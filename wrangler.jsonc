@@ -19,13 +19,51 @@
 		"enabled": true
 	},
 	"upload_source_maps": true,
+	"vars": {
+		// 管理后台鉴权：只有这个邮箱登录后才能访问 /api/admin/* 接口
+		"ADMIN_EMAIL": "bjxiaowen@126.com"
+	},
 	"d1_databases": [
 		{
 			"binding": "kanji_quest_db",
 			"database_name": "kanji-quest-db",
 			"database_id": "e25093d7-23f3-45bc-a8d9-0043a93abcca"
 		}
-	]
+	],
+	"kv_namespaces": [
+		{
+			"binding": "AUDIO_KV",
+			"id": "b690fddffb7e4d4481348c84ce0d6d52"
+		}
+	],
+	"ai": {
+		"binding": "AI"
+	},
+	"env": {
+		// dev 环境：单独部署一个 Worker（kanji-quest-api-dev），跟正式环境用同一个 D1/KV，方便测试又不影响生产
+		"dev": {
+			"name": "kanji-quest-api-dev",
+			"vars": {
+				"ADMIN_EMAIL": "bjxiaowen@126.com"
+			},
+			"d1_databases": [
+				{
+					"binding": "kanji_quest_db",
+					"database_name": "kanji-quest-db",
+					"database_id": "e25093d7-23f3-45bc-a8d9-0043a93abcca"
+				}
+			],
+			"kv_namespaces": [
+				{
+					"binding": "AUDIO_KV",
+					"id": "b690fddffb7e4d4481348c84ce0d6d52"
+				}
+			],
+			"ai": {
+				"binding": "AI"
+			}
+		}
+	}
 	/**
 	 * Smart Placement
 	 * https://developers.cloudflare.com/workers/configuration/smart-placement/#smart-placement

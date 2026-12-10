@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+  <!-- 紫色圆角方块背景，和 App logo 一致 -->
+  <rect width="100" height="100" rx="22" fill="#6D28D9"/>
+  <!-- 塔形图标（4个叠加矩形），与 LobbyView logo-icon 相同 -->
+  <g transform="translate(17, 17) scale(2.75)" stroke="white" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <rect x="2" y="19" width="20" height="2" rx="1"/>
+    <rect x="5" y="14" width="14" height="3" rx="1"/>
+    <rect x="8" y="9" width="8" height="3" rx="1"/>
+    <rect x="10" y="4" width="4" height="3" rx="1"/>
+  </g>
+</svg>
