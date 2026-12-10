@@ -1402,14 +1402,22 @@ app.get('/api/en/word-progress', async (c) => {
   return c.json(ok(data))
 })
 
+// D1 批量执行：按 100 条一组 db.batch，一组一次往返（逐条 await 时 500 条要 14 秒）
+async function runBatched(db: D1Database, stmts: D1PreparedStatement[], size = 100) {
+  for (let i = 0; i < stmts.length; i += size) await db.batch(stmts.slice(i, i + size))
+}
+
 app.put('/api/en/word-progress', async (c) => {
   const payload = await auth(c)
   if (!payload) return c.json(err('未登录', 401))
   const { entries } = await c.req.json()
   if (!entries || typeof entries !== 'object') return c.json(err('参数错误'))
   const db = c.env.kanji_quest_db
+  // 一次批量写入，不再一行一个 await——几百上千条进度时逐条写要十几秒到一分钟，
+  // 用户中途切页面请求就被掐断，只同步上去一部分
+  const stmts: D1PreparedStatement[] = []
   for (const [wordId, s] of Object.entries(entries) as [string, any][]) {
-    await db.prepare(`
+    stmts.push(db.prepare(`
       INSERT INTO en_word_progress (user_id, word_id, streak, wrong_count, stage, due_at, mastered, client_updated_at, first_seen_at, stability, difficulty, reps, fsrs_state, last_review, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
       ON CONFLICT(user_id, word_id) DO UPDATE SET
@@ -1426,8 +1434,9 @@ app.put('/api/en/word-progress', async (c) => {
         updated_at = datetime('now')
     `).bind(payload.userId, Number(wordId), s?.streak || 0, s?.wrongCount || 0, s?.stage || 0,
              s?.dueAt || 0, s?.mastered ? 1 : 0, s?.updatedAt || 0, s?.firstSeenAt || 0,
-             s?.stability || 0, s?.difficulty || 0, s?.reps || 0, s?.fsrsState || 0, s?.lastReview || 0).run()
+             s?.stability || 0, s?.difficulty || 0, s?.reps || 0, s?.fsrsState || 0, s?.lastReview || 0))
   }
+  await runBatched(db, stmts)
   return c.json(ok(null))
 })
 
@@ -1464,8 +1473,11 @@ app.put('/api/en/dict-progress', async (c) => {
   const { entries } = await c.req.json()
   if (!entries || typeof entries !== 'object') return c.json(err('参数错误'))
   const db = c.env.kanji_quest_db
+  // 一次批量写入，不再一行一个 await——几百上千条进度时逐条写要十几秒到一分钟，
+  // 用户中途切页面请求就被掐断，只同步上去一部分
+  const stmts: D1PreparedStatement[] = []
   for (const [sentenceId, s] of Object.entries(entries) as [string, any][]) {
-    await db.prepare(`
+    stmts.push(db.prepare(`
       INSERT INTO en_dict_progress (user_id, sentence_id, streak, wrong_count, stage, due_at, mastered, client_updated_at, first_seen_at, stability, difficulty, reps, fsrs_state, last_review, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
       ON CONFLICT(user_id, sentence_id) DO UPDATE SET
@@ -1482,8 +1494,9 @@ app.put('/api/en/dict-progress', async (c) => {
         updated_at = datetime('now')
     `).bind(payload.userId, Number(sentenceId), s?.streak || 0, s?.wrongCount || 0, s?.stage || 0,
              s?.dueAt || 0, s?.mastered ? 1 : 0, s?.updatedAt || 0, s?.firstSeenAt || 0,
-             s?.stability || 0, s?.difficulty || 0, s?.reps || 0, s?.fsrsState || 0, s?.lastReview || 0).run()
+             s?.stability || 0, s?.difficulty || 0, s?.reps || 0, s?.fsrsState || 0, s?.lastReview || 0))
   }
+  await runBatched(db, stmts)
   return c.json(ok(null))
 })
 
@@ -1593,8 +1606,11 @@ app.put('/api/en/grammar-progress', async (c) => {
   const { entries } = await c.req.json()
   if (!entries || typeof entries !== 'object') return c.json(err('参数错误'))
   const db = c.env.kanji_quest_db
+  // 一次批量写入，不再一行一个 await——几百上千条进度时逐条写要十几秒到一分钟，
+  // 用户中途切页面请求就被掐断，只同步上去一部分
+  const stmts: D1PreparedStatement[] = []
   for (const [grammarId, s] of Object.entries(entries) as [string, any][]) {
-    await db.prepare(`
+    stmts.push(db.prepare(`
       INSERT INTO en_grammar_progress (user_id, grammar_id, due_at, mastered, client_updated_at, first_seen_at, stability, difficulty, reps, fsrs_state, last_review, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
       ON CONFLICT(user_id, grammar_id) DO UPDATE SET
@@ -1609,8 +1625,9 @@ app.put('/api/en/grammar-progress', async (c) => {
         fsrs_state = excluded.fsrs_state, last_review = excluded.last_review,
         updated_at = datetime('now')
     `).bind(payload.userId, Number(grammarId), s?.dueAt || 0, s?.mastered ? 1 : 0, s?.updatedAt || 0, s?.firstSeenAt || 0,
-             s?.stability || 0, s?.difficulty || 0, s?.reps || 0, s?.fsrsState || 0, s?.lastReview || 0).run()
+             s?.stability || 0, s?.difficulty || 0, s?.reps || 0, s?.fsrsState || 0, s?.lastReview || 0))
   }
+  await runBatched(db, stmts)
   return c.json(ok(null))
 })
 
@@ -1646,17 +1663,21 @@ app.put('/api/en/article-dict-progress', async (c) => {
   const { entries } = await c.req.json()
   if (!entries || typeof entries !== 'object') return c.json(err('参数错误'))
   const db = c.env.kanji_quest_db
+  // 一次批量写入，不再一行一个 await——几百上千条进度时逐条写要十几秒到一分钟，
+  // 用户中途切页面请求就被掐断，只同步上去一部分
+  const stmts: D1PreparedStatement[] = []
   for (const [key, s] of Object.entries(entries) as [string, any][]) {
     const [articleId, sentIdx] = key.split(':')
-    await db.prepare(`
+    stmts.push(db.prepare(`
       INSERT INTO en_article_dict_progress (user_id, article_id, sent_idx, status, hint_words, client_updated_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
       ON CONFLICT(user_id, article_id, sent_idx) DO UPDATE SET
         status = excluded.status, hint_words = excluded.hint_words,
         client_updated_at = excluded.client_updated_at, updated_at = datetime('now')
     `).bind(payload.userId, Number(articleId), Number(sentIdx), s?.status || 'viewed',
-             s?.hintWords || 0, s?.clientUpdatedAt || 0).run()
+             s?.hintWords || 0, s?.clientUpdatedAt || 0))
   }
+  await runBatched(db, stmts)
   return c.json(ok(null))
 })
 
@@ -1693,8 +1714,11 @@ app.put('/api/en/speak-progress', async (c) => {
   const { entries } = await c.req.json()
   if (!entries || typeof entries !== 'object') return c.json(err('参数错误'))
   const db = c.env.kanji_quest_db
+  // 一次批量写入，不再一行一个 await——几百上千条进度时逐条写要十几秒到一分钟，
+  // 用户中途切页面请求就被掐断，只同步上去一部分
+  const stmts: D1PreparedStatement[] = []
   for (const [sentenceId, s] of Object.entries(entries) as [string, any][]) {
-    await db.prepare(`
+    stmts.push(db.prepare(`
       INSERT INTO en_speak_progress (user_id, sentence_id, streak, wrong_count, stage, due_at, mastered, best_score, client_updated_at, first_seen_at, stability, difficulty, reps, fsrs_state, last_review, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
       ON CONFLICT(user_id, sentence_id) DO UPDATE SET
@@ -1711,8 +1735,9 @@ app.put('/api/en/speak-progress', async (c) => {
         updated_at = datetime('now')
     `).bind(payload.userId, Number(sentenceId), s?.streak || 0, s?.wrongCount || 0, s?.stage || 0,
              s?.dueAt || 0, s?.mastered ? 1 : 0, s?.bestScore || 0, s?.updatedAt || 0, s?.firstSeenAt || 0,
-             s?.stability || 0, s?.difficulty || 0, s?.reps || 0, s?.fsrsState || 0, s?.lastReview || 0).run()
+             s?.stability || 0, s?.difficulty || 0, s?.reps || 0, s?.fsrsState || 0, s?.lastReview || 0))
   }
+  await runBatched(db, stmts)
   return c.json(ok(null))
 })
 
@@ -1750,8 +1775,11 @@ app.put('/api/jp/speak-progress', async (c) => {
   const { entries } = await c.req.json()
   if (!entries || typeof entries !== 'object') return c.json(err('参数错误'))
   const db = c.env.kanji_quest_db
+  // 一次批量写入，不再一行一个 await——几百上千条进度时逐条写要十几秒到一分钟，
+  // 用户中途切页面请求就被掐断，只同步上去一部分
+  const stmts: D1PreparedStatement[] = []
   for (const [sentenceId, s] of Object.entries(entries) as [string, any][]) {
-    await db.prepare(`
+    stmts.push(db.prepare(`
       INSERT INTO jp_speak_progress (user_id, sentence_id, streak, wrong_count, stage, due_at, mastered, best_score, client_updated_at, first_seen_at, stability, difficulty, reps, fsrs_state, last_review, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
       ON CONFLICT(user_id, sentence_id) DO UPDATE SET
@@ -1768,8 +1796,9 @@ app.put('/api/jp/speak-progress', async (c) => {
         updated_at = datetime('now')
     `).bind(payload.userId, Number(sentenceId), s?.streak || 0, s?.wrongCount || 0, s?.stage || 0,
              s?.dueAt || 0, s?.mastered ? 1 : 0, s?.bestScore || 0, s?.updatedAt || 0, s?.firstSeenAt || 0,
-             s?.stability || 0, s?.difficulty || 0, s?.reps || 0, s?.fsrsState || 0, s?.lastReview || 0).run()
+             s?.stability || 0, s?.difficulty || 0, s?.reps || 0, s?.fsrsState || 0, s?.lastReview || 0))
   }
+  await runBatched(db, stmts)
   return c.json(ok(null))
 })
 
@@ -1846,8 +1875,11 @@ app.put('/api/grammar-progress', async (c) => {
   const { entries } = await c.req.json()
   if (!entries || typeof entries !== 'object') return c.json(err('参数错误'))
   const db = c.env.kanji_quest_db
+  // 一次批量写入，不再一行一个 await——几百上千条进度时逐条写要十几秒到一分钟，
+  // 用户中途切页面请求就被掐断，只同步上去一部分
+  const stmts: D1PreparedStatement[] = []
   for (const [grammarId, s] of Object.entries(entries) as [string, any][]) {
-    await db.prepare(`
+    stmts.push(db.prepare(`
       INSERT INTO grammar_progress (user_id, grammar_id, step, streak, wrong_count, stage, due_at, mastered, client_updated_at, first_seen_at, stability, difficulty, reps, fsrs_state, last_review, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
       ON CONFLICT(user_id, grammar_id) DO UPDATE SET
@@ -1864,8 +1896,9 @@ app.put('/api/grammar-progress', async (c) => {
         updated_at = datetime('now')
     `).bind(payload.userId, Number(grammarId), s?.step || 0, s?.streak || 0, s?.wrongCount || 0, s?.stage || 0,
              s?.dueAt || 0, s?.mastered ? 1 : 0, s?.updatedAt || 0, s?.firstSeenAt || 0,
-             s?.stability || 0, s?.difficulty || 0, s?.reps || 0, s?.fsrsState || 0, s?.lastReview || 0).run()
+             s?.stability || 0, s?.difficulty || 0, s?.reps || 0, s?.fsrsState || 0, s?.lastReview || 0))
   }
+  await runBatched(db, stmts)
   return c.json(ok(null))
 })
 
@@ -1970,8 +2003,11 @@ app.put('/api/root-word-progress', async (c) => {
   const { entries } = await c.req.json()
   if (!entries || typeof entries !== 'object') return c.json(err('参数错误'))
   const db = c.env.kanji_quest_db
+  // 一次批量写入，不再一行一个 await——几百上千条进度时逐条写要十几秒到一分钟，
+  // 用户中途切页面请求就被掐断，只同步上去一部分
+  const stmts: D1PreparedStatement[] = []
   for (const [rootWordId, s] of Object.entries(entries) as [string, any][]) {
-    await db.prepare(`
+    stmts.push(db.prepare(`
       INSERT INTO root_word_progress (user_id, root_word_id, streak, wrong_count, stage, due_at, mastered, client_updated_at, first_seen_at, stability, difficulty, reps, fsrs_state, last_review, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
       ON CONFLICT(user_id, root_word_id) DO UPDATE SET
@@ -1988,8 +2024,9 @@ app.put('/api/root-word-progress', async (c) => {
         updated_at = datetime('now')
     `).bind(payload.userId, Number(rootWordId), s?.streak || 0, s?.wrongCount || 0, s?.stage || 0,
              s?.dueAt || 0, s?.mastered ? 1 : 0, s?.updatedAt || 0, s?.firstSeenAt || 0,
-             s?.stability || 0, s?.difficulty || 0, s?.reps || 0, s?.fsrsState || 0, s?.lastReview || 0).run()
+             s?.stability || 0, s?.difficulty || 0, s?.reps || 0, s?.fsrsState || 0, s?.lastReview || 0))
   }
+  await runBatched(db, stmts)
   return c.json(ok(null))
 })
 
