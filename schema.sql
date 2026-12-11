@@ -235,6 +235,7 @@ CREATE TABLE IF NOT EXISTS en_articles (
   dictation_enabled INTEGER DEFAULT 0, -- 是不是要在"美文听写"里出现——独立于 lrc_data 是否存在的
                      -- 后台开关，默认关闭；后台管理员配好 lrc_data、确认质量没问题后手动开启，
                      -- 不是只要有 lrc_data 就自动出现（配好了但还没检查过，不该直接暴露给用户）
+  visible     INTEGER NOT NULL DEFAULT 1, -- 前台显示开关：0 = 前台完全不出现（后台仍可编辑），见 migrations/0045
   created_at  TEXT DEFAULT (datetime('now')),
   updated_at  TEXT DEFAULT (datetime('now'))
 );
@@ -261,6 +262,7 @@ CREATE TABLE IF NOT EXISTS jp_articles (
   audio_intro_sec REAL DEFAULT 0,
   lrc_data    TEXT,
   dictation_enabled INTEGER DEFAULT 0,
+  visible     INTEGER NOT NULL DEFAULT 1,
   furigana_data TEXT, -- 注音数据：JSON，扁平数组，下标对应前台实际渲染的"行"——有 lrc_data 就是
                        -- lrc 行的顺序，没有就是按段落切句（splitJpSentences，跟前台 sentencesOf()
                        -- 同一套规则）摊平后的顺序；每行是 [{t:片段文字, r:读音}, ...]；

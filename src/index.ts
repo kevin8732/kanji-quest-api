@@ -1105,7 +1105,7 @@ app.get('/api/en/articles', async (c) => {
              lrc_data IS NOT NULL AS has_lrc,
              json_array_length(lrc_data) AS lrc_count,
              dictation_enabled
-      FROM en_articles ORDER BY id DESC
+      FROM en_articles WHERE visible = 1 ORDER BY id DESC
     `).all()
     return c.json(ok({ list: results }))
   } catch (e: any) {
@@ -1116,7 +1116,7 @@ app.get('/api/en/articles', async (c) => {
 app.get('/api/en/articles/:id', async (c) => {
   try {
     const row = await c.env.kanji_quest_db.prepare(
-      'SELECT id, title, author, level, genre, paragraphs, has_audio, audio_url, audio_intro_sec, lrc_data, updated_at FROM en_articles WHERE id = ?'
+      'SELECT id, title, author, level, genre, paragraphs, has_audio, audio_url, audio_intro_sec, lrc_data, updated_at FROM en_articles WHERE id = ? AND visible = 1'
     ).bind(c.req.param('id')).first() as any
     if (!row) return c.json(err('文章不存在', 404))
     row.paragraphs = row.paragraphs ? JSON.parse(row.paragraphs) : []
@@ -1147,7 +1147,7 @@ app.get('/api/jp/articles', async (c) => {
              lrc_data IS NOT NULL AS has_lrc,
              json_array_length(lrc_data) AS lrc_count,
              dictation_enabled
-      FROM jp_articles ORDER BY id DESC
+      FROM jp_articles WHERE visible = 1 ORDER BY id DESC
     `).all()
     return c.json(ok({ list: results }))
   } catch (e: any) {
@@ -1158,7 +1158,7 @@ app.get('/api/jp/articles', async (c) => {
 app.get('/api/jp/articles/:id', async (c) => {
   try {
     const row = await c.env.kanji_quest_db.prepare(
-      'SELECT id, title, author, level, genre, paragraphs, has_audio, audio_url, audio_intro_sec, lrc_data, furigana_data, updated_at FROM jp_articles WHERE id = ?'
+      'SELECT id, title, author, level, genre, paragraphs, has_audio, audio_url, audio_intro_sec, lrc_data, furigana_data, updated_at FROM jp_articles WHERE id = ? AND visible = 1'
     ).bind(c.req.param('id')).first() as any
     if (!row) return c.json(err('文章不存在', 404))
     row.paragraphs = row.paragraphs ? JSON.parse(row.paragraphs) : []
@@ -1180,7 +1180,7 @@ app.get('/api/en/article-genres', async (c) => {
     const { results } = await c.env.kanji_quest_db.prepare(`
       SELECT g.name genre, COUNT(a.id) n
       FROM en_article_genres g
-      LEFT JOIN en_articles a ON a.genre = g.name
+      LEFT JOIN en_articles a ON a.genre = g.name AND a.visible = 1
       WHERE g.enabled = 1
       GROUP BY g.name
       HAVING n > 0
@@ -5539,6 +5539,9 @@ app.get('/api/admin/articles', async (c) => {
   if (genre)  { where.push('genre = ?'); args.push(genre) }
   if (dictation === 'on')  { where.push('dictation_enabled = ?'); args.push(1) }
   if (dictation === 'off') { where.push('dictation_enabled = ?'); args.push(0) }
+  const visible = c.req.query('visible') || '' // 'on' | 'off' | ''
+  if (visible === 'on')  where.push('visible = 1')
+  if (visible === 'off') where.push('visible = 0')
   const whereSql = where.length ? 'WHERE ' + where.join(' AND ') : ''
 
   // 排序字段/方向都得拼进 SQL 字符串（占位符只能绑值），所以严格按白名单选，绝不直接拼用户输入
@@ -5953,6 +5956,16 @@ app.put('/api/admin/articles/:id/lrc', async (c) => {
 
 // 这篇文章要不要在"美文听写"里出现——独立于 lrc_data 是否存在的开关，默认关闭；
 // 只有配好 lrc_data 又确认没问题的文章才手动打开，不是配了时间轴就自动上线
+// 前台显示开关：关掉后这篇文章在前台所有地方都不出现（列表/详情/听写/首页统计），后台照常可编辑
+app.put('/api/admin/articles/:id/visible', async (c) => {
+  if (!await requireAdminPermission(c, 'content:write')) return c.json(err('无权限', 403))
+  const { visible } = await c.req.json()
+  await c.env.kanji_quest_db.prepare(
+    "UPDATE en_articles SET visible = ?, updated_at = datetime('now') WHERE id = ?"
+  ).bind(visible ? 1 : 0, c.req.param('id')).run()
+  return c.json(ok(null))
+})
+
 app.put('/api/admin/articles/:id/dictation-enabled', async (c) => {
   if (!await requireAdminPermission(c, 'content:write')) return c.json(err('无权限', 403))
   const { enabled } = await c.req.json()
@@ -5981,6 +5994,9 @@ app.get('/api/admin/jp-articles', async (c) => {
   if (search) { where.push('title LIKE ?'); args.push(`%${search}%`) }
   if (level)  { where.push('level = ?'); args.push(level) }
   if (genre)  { where.push('genre = ?'); args.push(genre) }
+  const visible = c.req.query('visible') || '' // 'on' | 'off' | ''
+  if (visible === 'on')  where.push('visible = 1')
+  if (visible === 'off') where.push('visible = 0')
   const whereSql = where.length ? 'WHERE ' + where.join(' AND ') : ''
 
   const SORT_COLUMNS: Record<string, string> = { id: 'id', created_at: 'created_at', updated_at: 'updated_at', title: 'title' }
@@ -6724,6 +6740,16 @@ app.put('/api/admin/jp-articles/:id/lrc', async (c) => {
     "UPDATE jp_articles SET lrc_data = ?, paragraphs = ?, updated_at = datetime('now') WHERE id = ?"
   ).bind(JSON.stringify(validated), JSON.stringify(paragraphs), c.req.param('id')).run()
   return c.json(ok({ lrcData: validated }))
+})
+
+// 前台显示开关：关掉后这篇文章在前台所有地方都不出现（列表/详情/听写/首页统计），后台照常可编辑
+app.put('/api/admin/jp-articles/:id/visible', async (c) => {
+  if (!await requireAdminPermission(c, 'content:write')) return c.json(err('无权限', 403))
+  const { visible } = await c.req.json()
+  await c.env.kanji_quest_db.prepare(
+    "UPDATE jp_articles SET visible = ?, updated_at = datetime('now') WHERE id = ?"
+  ).bind(visible ? 1 : 0, c.req.param('id')).run()
+  return c.json(ok(null))
 })
 
 app.put('/api/admin/jp-articles/:id/dictation-enabled', async (c) => {
