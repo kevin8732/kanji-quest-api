@@ -1387,7 +1387,7 @@ app.get('/api/en/word-progress', async (c) => {
   const payload = await auth(c)
   if (!payload) return c.json(err('未登录', 401))
   const { results } = await c.env.kanji_quest_db
-    .prepare('SELECT word_id, streak, wrong_count, stage, due_at, mastered, client_updated_at, first_seen_at, stability, difficulty, reps, fsrs_state, last_review FROM en_word_progress WHERE user_id = ?')
+    .prepare('SELECT word_id, streak, wrong_count, stage, due_at, mastered, client_updated_at, first_seen_at, stability, difficulty, reps, fsrs_state, last_review, day_start_at, day_start_stability, last_practiced_at FROM en_word_progress WHERE user_id = ?')
     .bind(payload.userId).all() as any
   const data: Record<string, any> = {}
   for (const r of results as any[]) {
@@ -1397,6 +1397,8 @@ app.get('/api/en/word-progress', async (c) => {
       firstSeenAt: r.first_seen_at,
       stability: r.stability, difficulty: r.difficulty, reps: r.reps,
       fsrsState: r.fsrs_state, lastReview: r.last_review,
+      dayStartAt: r.day_start_at || 0, dayStartStability: r.day_start_stability || 0,
+      lastPracticedAt: r.last_practiced_at || 0,
     }
   }
   return c.json(ok(data))
@@ -1418,8 +1420,8 @@ app.put('/api/en/word-progress', async (c) => {
   const stmts: D1PreparedStatement[] = []
   for (const [wordId, s] of Object.entries(entries) as [string, any][]) {
     stmts.push(db.prepare(`
-      INSERT INTO en_word_progress (user_id, word_id, streak, wrong_count, stage, due_at, mastered, client_updated_at, first_seen_at, stability, difficulty, reps, fsrs_state, last_review, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+      INSERT INTO en_word_progress (user_id, word_id, streak, wrong_count, stage, due_at, mastered, client_updated_at, first_seen_at, stability, difficulty, reps, fsrs_state, last_review, day_start_at, day_start_stability, last_practiced_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
       ON CONFLICT(user_id, word_id) DO UPDATE SET
         streak = excluded.streak, wrong_count = excluded.wrong_count, stage = excluded.stage,
         due_at = excluded.due_at, mastered = excluded.mastered,
@@ -1431,10 +1433,13 @@ app.put('/api/en/word-progress', async (c) => {
         END,
         stability = excluded.stability, difficulty = excluded.difficulty, reps = excluded.reps,
         fsrs_state = excluded.fsrs_state, last_review = excluded.last_review,
+        day_start_at = excluded.day_start_at, day_start_stability = excluded.day_start_stability,
+        last_practiced_at = MAX(en_word_progress.last_practiced_at, excluded.last_practiced_at),
         updated_at = datetime('now')
     `).bind(payload.userId, Number(wordId), s?.streak || 0, s?.wrongCount || 0, s?.stage || 0,
              s?.dueAt || 0, s?.mastered ? 1 : 0, s?.updatedAt || 0, s?.firstSeenAt || 0,
-             s?.stability || 0, s?.difficulty || 0, s?.reps || 0, s?.fsrsState || 0, s?.lastReview || 0))
+             s?.stability || 0, s?.difficulty || 0, s?.reps || 0, s?.fsrsState || 0, s?.lastReview || 0,
+             s?.dayStartAt || 0, s?.dayStartStability || 0, s?.lastPracticedAt || 0))
   }
   await runBatched(db, stmts)
   return c.json(ok(null))
@@ -1452,7 +1457,7 @@ app.get('/api/en/dict-progress', async (c) => {
   const payload = await auth(c)
   if (!payload) return c.json(err('未登录', 401))
   const { results } = await c.env.kanji_quest_db
-    .prepare('SELECT sentence_id, streak, wrong_count, stage, due_at, mastered, client_updated_at, first_seen_at, stability, difficulty, reps, fsrs_state, last_review FROM en_dict_progress WHERE user_id = ?')
+    .prepare('SELECT sentence_id, streak, wrong_count, stage, due_at, mastered, client_updated_at, first_seen_at, stability, difficulty, reps, fsrs_state, last_review, day_start_at, day_start_stability, last_practiced_at FROM en_dict_progress WHERE user_id = ?')
     .bind(payload.userId).all() as any
   const data: Record<string, any> = {}
   for (const r of results as any[]) {
@@ -1462,6 +1467,8 @@ app.get('/api/en/dict-progress', async (c) => {
       firstSeenAt: r.first_seen_at,
       stability: r.stability, difficulty: r.difficulty, reps: r.reps,
       fsrsState: r.fsrs_state, lastReview: r.last_review,
+      dayStartAt: r.day_start_at || 0, dayStartStability: r.day_start_stability || 0,
+      lastPracticedAt: r.last_practiced_at || 0,
     }
   }
   return c.json(ok(data))
@@ -1478,8 +1485,8 @@ app.put('/api/en/dict-progress', async (c) => {
   const stmts: D1PreparedStatement[] = []
   for (const [sentenceId, s] of Object.entries(entries) as [string, any][]) {
     stmts.push(db.prepare(`
-      INSERT INTO en_dict_progress (user_id, sentence_id, streak, wrong_count, stage, due_at, mastered, client_updated_at, first_seen_at, stability, difficulty, reps, fsrs_state, last_review, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+      INSERT INTO en_dict_progress (user_id, sentence_id, streak, wrong_count, stage, due_at, mastered, client_updated_at, first_seen_at, stability, difficulty, reps, fsrs_state, last_review, day_start_at, day_start_stability, last_practiced_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
       ON CONFLICT(user_id, sentence_id) DO UPDATE SET
         streak = excluded.streak, wrong_count = excluded.wrong_count, stage = excluded.stage,
         due_at = excluded.due_at, mastered = excluded.mastered,
@@ -1491,10 +1498,13 @@ app.put('/api/en/dict-progress', async (c) => {
         END,
         stability = excluded.stability, difficulty = excluded.difficulty, reps = excluded.reps,
         fsrs_state = excluded.fsrs_state, last_review = excluded.last_review,
+        day_start_at = excluded.day_start_at, day_start_stability = excluded.day_start_stability,
+        last_practiced_at = MAX(en_dict_progress.last_practiced_at, excluded.last_practiced_at),
         updated_at = datetime('now')
     `).bind(payload.userId, Number(sentenceId), s?.streak || 0, s?.wrongCount || 0, s?.stage || 0,
              s?.dueAt || 0, s?.mastered ? 1 : 0, s?.updatedAt || 0, s?.firstSeenAt || 0,
-             s?.stability || 0, s?.difficulty || 0, s?.reps || 0, s?.fsrsState || 0, s?.lastReview || 0))
+             s?.stability || 0, s?.difficulty || 0, s?.reps || 0, s?.fsrsState || 0, s?.lastReview || 0,
+             s?.dayStartAt || 0, s?.dayStartStability || 0, s?.lastPracticedAt || 0))
   }
   await runBatched(db, stmts)
   return c.json(ok(null))
@@ -1586,7 +1596,7 @@ app.get('/api/en/grammar-progress', async (c) => {
   const payload = await auth(c)
   if (!payload) return c.json(err('未登录', 401))
   const { results } = await c.env.kanji_quest_db
-    .prepare('SELECT grammar_id, due_at, mastered, client_updated_at, first_seen_at, stability, difficulty, reps, fsrs_state, last_review FROM en_grammar_progress WHERE user_id = ?')
+    .prepare('SELECT grammar_id, due_at, mastered, client_updated_at, first_seen_at, stability, difficulty, reps, fsrs_state, last_review, day_start_at, day_start_stability, last_practiced_at FROM en_grammar_progress WHERE user_id = ?')
     .bind(payload.userId).all() as any
   const data: Record<string, any> = {}
   for (const r of results as any[]) {
@@ -1595,6 +1605,8 @@ app.get('/api/en/grammar-progress', async (c) => {
       firstSeenAt: r.first_seen_at,
       stability: r.stability, difficulty: r.difficulty, reps: r.reps,
       fsrsState: r.fsrs_state, lastReview: r.last_review,
+      dayStartAt: r.day_start_at || 0, dayStartStability: r.day_start_stability || 0,
+      lastPracticedAt: r.last_practiced_at || 0,
     }
   }
   return c.json(ok(data))
@@ -1611,8 +1623,8 @@ app.put('/api/en/grammar-progress', async (c) => {
   const stmts: D1PreparedStatement[] = []
   for (const [grammarId, s] of Object.entries(entries) as [string, any][]) {
     stmts.push(db.prepare(`
-      INSERT INTO en_grammar_progress (user_id, grammar_id, due_at, mastered, client_updated_at, first_seen_at, stability, difficulty, reps, fsrs_state, last_review, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+      INSERT INTO en_grammar_progress (user_id, grammar_id, due_at, mastered, client_updated_at, first_seen_at, stability, difficulty, reps, fsrs_state, last_review, day_start_at, day_start_stability, last_practiced_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
       ON CONFLICT(user_id, grammar_id) DO UPDATE SET
         due_at = excluded.due_at, mastered = excluded.mastered,
         client_updated_at = excluded.client_updated_at,
@@ -1623,9 +1635,12 @@ app.put('/api/en/grammar-progress', async (c) => {
         END,
         stability = excluded.stability, difficulty = excluded.difficulty, reps = excluded.reps,
         fsrs_state = excluded.fsrs_state, last_review = excluded.last_review,
+        day_start_at = excluded.day_start_at, day_start_stability = excluded.day_start_stability,
+        last_practiced_at = MAX(en_grammar_progress.last_practiced_at, excluded.last_practiced_at),
         updated_at = datetime('now')
     `).bind(payload.userId, Number(grammarId), s?.dueAt || 0, s?.mastered ? 1 : 0, s?.updatedAt || 0, s?.firstSeenAt || 0,
-             s?.stability || 0, s?.difficulty || 0, s?.reps || 0, s?.fsrsState || 0, s?.lastReview || 0))
+             s?.stability || 0, s?.difficulty || 0, s?.reps || 0, s?.fsrsState || 0, s?.lastReview || 0,
+             s?.dayStartAt || 0, s?.dayStartStability || 0, s?.lastPracticedAt || 0))
   }
   await runBatched(db, stmts)
   return c.json(ok(null))

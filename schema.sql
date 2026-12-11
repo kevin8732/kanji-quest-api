@@ -352,6 +352,9 @@ CREATE TABLE IF NOT EXISTS en_word_progress (
   reps        INTEGER DEFAULT 0, -- FSRS 算法状态：复习次数
   fsrs_state  INTEGER DEFAULT 0, -- FSRS 算法状态：New/Learning/Review/Relearning
   last_review INTEGER DEFAULT 0, -- FSRS 算法状态：上次复习的毫秒时间戳
+  day_start_at INTEGER NOT NULL DEFAULT 0,      -- 见 migrations/0047
+  day_start_stability REAL NOT NULL DEFAULT 0,
+  last_practiced_at INTEGER NOT NULL DEFAULT 0,
   updated_at  TEXT DEFAULT (datetime('now')),
   UNIQUE(user_id, word_id)
 );
@@ -373,6 +376,9 @@ CREATE TABLE IF NOT EXISTS en_dict_progress (
   reps        INTEGER DEFAULT 0,
   fsrs_state  INTEGER DEFAULT 0,
   last_review INTEGER DEFAULT 0,
+  day_start_at INTEGER NOT NULL DEFAULT 0,      -- 当天第一次作答时间（见 migrations/0046）
+  day_start_stability REAL NOT NULL DEFAULT 0,  -- 当天第一次作答前的稳定性，判断"今天才升进快掌握"
+  last_practiced_at INTEGER NOT NULL DEFAULT 0, -- 最近一次摸过（含提前练答对），跨设备算"今天练过"
   updated_at  TEXT DEFAULT (datetime('now')),
   UNIQUE(user_id, sentence_id)
 );
@@ -433,6 +439,9 @@ CREATE TABLE IF NOT EXISTS en_grammar_progress (
   reps        INTEGER DEFAULT 0,
   fsrs_state  INTEGER DEFAULT 0,
   last_review INTEGER DEFAULT 0,
+  day_start_at INTEGER NOT NULL DEFAULT 0,      -- 见 migrations/0047
+  day_start_stability REAL NOT NULL DEFAULT 0,
+  last_practiced_at INTEGER NOT NULL DEFAULT 0,
   updated_at  TEXT DEFAULT (datetime('now')),
   UNIQUE(user_id, grammar_id)
 );
