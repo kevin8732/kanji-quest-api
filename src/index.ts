@@ -2661,12 +2661,23 @@ app.get('/api/admin/sentences', async (c) => {
   return c.json(ok({ list: results, total: total.n || 0, page, pageSize }))
 })
 
+// 同一个库（听写 / 口语各算一个库）里不允许两条一模一样的句子（忽略大小写和首尾空格）——
+// 以前没拦，库里出现过两条 "I have a sore throat."，课程里引用时就成了重复句子
+async function findDuplicateSentence(db: D1Database, sentence: string, mode: string, exceptId: number | null = null) {
+  return await db.prepare(
+    'SELECT id FROM en_sentences WHERE mode = ? AND LOWER(TRIM(sentence)) = LOWER(?) AND id <> ? LIMIT 1'
+  ).bind(mode, sentence.trim(), exceptId ?? 0).first() as any
+}
+const SENTENCE_LIB_NAME: Record<string, string> = { listen: '听写句子', speak: '口语句子' }
+
 app.post('/api/admin/sentences', async (c) => {
   if (!await requireAdminPermission(c, 'content:write')) return c.json(err('无权限', 403))
   const b = await c.req.json()
   if (!b.sentence?.trim()) return c.json(err('句子不能为空'))
   const sentence = b.sentence.trim()
   const mode = b.mode === 'speak' ? 'speak' : 'listen'
+  const dup = await findDuplicateSentence(c.env.kanji_quest_db, sentence, mode)
+  if (dup) return c.json(err(`${SENTENCE_LIB_NAME[mode]}库里已经有这句话了，不用重复新增（可以在列表里搜索找到它）`))
   // 只有口语跟读句子才展示音标；留空才自动查，管理员自己填过的不覆盖
   let phonetic = b.phonetic?.trim() || null
   if (mode === 'speak' && !phonetic) {
@@ -2722,6 +2733,11 @@ app.post('/api/admin/sentences/batch-predict-frequency', async (c) => {
 app.put('/api/admin/sentences/:id', async (c) => {
   if (!await requireAdminPermission(c, 'content:write')) return c.json(err('无权限', 403))
   const b = await c.req.json()
+  if (b.sentence?.trim()) {
+    const mode = b.mode === 'speak' ? 'speak' : 'listen'
+    const dup = await findDuplicateSentence(c.env.kanji_quest_db, b.sentence, mode, Number(c.req.param('id')))
+    if (dup) return c.json(err(`${SENTENCE_LIB_NAME[mode]}库里已经有一模一样的句子了，改成这样会重复`))
+  }
   if (b.category?.trim()) await ensureSentenceCategory(c.env, b.category.trim())
   await c.env.kanji_quest_db.prepare(`
     UPDATE en_sentences SET sentence=?, meaning_cn=?, phonetic=?, difficulty=?, category=?,
@@ -3360,19 +3376,31 @@ app.post('/api/admin/word-lessons/:id/sentences', async (c) => {
   const lesson = await db.prepare('SELECT id FROM en_word_lessons WHERE id = ?').bind(lessonId).first()
   if (!lesson) return c.json(err('课不存在', 404))
   const ph = ids.map(() => '?').join(',')
-  const [{ results: valid }, { results: already }, max] = await Promise.all([
-    db.prepare(`SELECT id FROM en_sentences WHERE mode = 'listen' AND id IN (${ph})`).bind(...ids).all(),
+  // 同一课里不允许出现文字一样的句子：库里万一有两条一模一样的（以前没查重留下的），
+  // 课里已经有其中一条，另一条也不再加；这一次传进来的里面互相重复的，也只加第一条
+  const [{ results: valid }, { results: already }, max, { results: inLessonTexts }] = await Promise.all([
+    db.prepare(`SELECT id, LOWER(TRIM(sentence)) t FROM en_sentences WHERE mode = 'listen' AND id IN (${ph})`).bind(...ids).all(),
     db.prepare(`SELECT sentence_id FROM en_lesson_sentences WHERE lesson_id = ? AND sentence_id IN (${ph})`).bind(lessonId, ...ids).all(),
     db.prepare('SELECT COALESCE(MAX(sort_order), 0) m FROM en_lesson_sentences WHERE lesson_id = ?').bind(lessonId).first() as Promise<any>,
+    db.prepare('SELECT LOWER(TRIM(s.sentence)) t FROM en_lesson_sentences ls JOIN en_sentences s ON s.id = ls.sentence_id WHERE ls.lesson_id = ?').bind(lessonId).all(),
   ])
-  const ok_ = new Set((valid as any[]).map(r => r.id))
+  const textOf = new Map((valid as any[]).map(r => [r.id, r.t]))
   const skip = new Set((already as any[]).map(r => r.sentence_id))
-  const todo = ids.filter(id => ok_.has(id) && !skip.has(id))
+  const seenText = new Set((inLessonTexts as any[]).map(r => r.t))
+  const todo: number[] = []
+  let duplicate = 0
+  for (const id of ids) {
+    if (!textOf.has(id) || skip.has(id)) continue
+    const t = textOf.get(id)
+    if (seenText.has(t)) { duplicate++; continue }
+    seenText.add(t)
+    todo.push(id)
+  }
   if (todo.length) {
     const stmt = db.prepare('INSERT OR IGNORE INTO en_lesson_sentences (lesson_id, sentence_id, sort_order) VALUES (?, ?, ?)')
     await db.batch(todo.map((id, i) => stmt.bind(lessonId, id, (max?.m || 0) + i + 1)))
   }
-  return c.json(ok({ added: todo.length, already: ids.filter(id => skip.has(id)).length }))
+  return c.json(ok({ added: todo.length, already: ids.filter(id => skip.has(id)).length, duplicate }))
 })
 
 app.get('/api/admin/word-lessons/:id/sentences', async (c) => {
