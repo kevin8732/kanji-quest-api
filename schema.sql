@@ -784,3 +784,50 @@ INSERT INTO jp_sentences (sentence, reading, meaning_cn, difficulty, category, m
 ('彼女の主張は、経済成長が必ず社会的な流動性の向上につながるという考え方に疑問を投げかけている。', 'かのじょのしゅちょうは、けいざいせいちょうがかならずしゃかいてきなりゅうどうせいのこうじょうにつながるというかんがえかたにぎもんをなげかけている。', '她的论点对经济增长必然带来社会流动性提高这一观点提出了质疑。', '困难', 'Academic', 'speak', 0),
 ('サンプルの数が少なすぎて、結果を再現できるか委員会は心配していた。', 'サンプルのかずがすくなすぎて、けっかをさいげんできるかいいんかいはしんぱいしていた。', '委员会担心样本量太小，导致结果难以重现。', '困难', 'Academic', 'speak', 0),
 ('一つの原因のせいにするのは単純すぎる気がする。明らかにいくつもの要因が絡んでいたはずだから。', 'ひとつのげんいんのせいにするのはたんじゅんすぎるきがする。あきらかにいくつものよういんがからんでいたはずだから。', '把这归结为单一原因感觉太简化了，明明有好几个因素在起作用。', '困难', 'Academic', 'speak', 0);
+
+-- 课程词表：老师课文里要背的单词。两层结构——课程（如"王老师 · 口语课"）→ 课（如"第 3 课 Health"）。
+-- 跟"分类"(en_words.category) 是两回事：分类是单词本身的唯一归属（一个词只能在一个分类），
+-- 课程词表只是"引用"已有单词，同一个词可以同时在某个分类里、也在任意多个课里，不搬动单词本身。
+-- 学习进度仍然只按单词算（en_word_progress），课里背熟了，在分类里也算熟。
+
+CREATE TABLE IF NOT EXISTS en_word_courses (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  name        TEXT NOT NULL,
+  enabled     INTEGER NOT NULL DEFAULT 1, -- 停用后前台看不到这门课程（单词和进度都不受影响）
+  sort_order  INTEGER NOT NULL DEFAULT 0,
+  created_at  TEXT DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS en_word_lessons (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  course_id   INTEGER NOT NULL,
+  name        TEXT NOT NULL,
+  enabled     INTEGER NOT NULL DEFAULT 1,
+  sort_order  INTEGER NOT NULL DEFAULT 0,
+  created_at  TEXT DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_en_word_lessons_course ON en_word_lessons(course_id);
+
+-- sort_order 保留导入时粘贴的顺序（= 课文里出现的顺序），前台按这个顺序学
+CREATE TABLE IF NOT EXISTS en_word_lesson_items (
+  lesson_id   INTEGER NOT NULL,
+  word_id     INTEGER NOT NULL,
+  sort_order  INTEGER NOT NULL DEFAULT 0,
+  created_at  TEXT DEFAULT (datetime('now')),
+  PRIMARY KEY (lesson_id, word_id)
+);
+CREATE INDEX IF NOT EXISTS idx_en_word_lesson_items_word ON en_word_lesson_items(word_id);
+
+-- 课程句子：老师课文里的句子，跟课程单词（0048）共用同一套"课程 → 课"。一课里同时有单词和句子。
+-- 跟单词一样只"引用"句子：只能从听写句子库（en_sentences, mode = 'listen'）里搜索勾选，
+-- 课程里不新建句子；库里没有的先去"听写句子"新增。听写进度、口语进度各算各的，都按句子 id。
+
+-- sort_order 保留课文里的顺序
+CREATE TABLE IF NOT EXISTS en_lesson_sentences (
+  lesson_id    INTEGER NOT NULL,
+  sentence_id  INTEGER NOT NULL,
+  sort_order   INTEGER NOT NULL DEFAULT 0,
+  created_at   TEXT DEFAULT (datetime('now')),
+  PRIMARY KEY (lesson_id, sentence_id)
+);
+CREATE INDEX IF NOT EXISTS idx_en_lesson_sentences_sentence ON en_lesson_sentences(sentence_id);

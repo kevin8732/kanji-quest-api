@@ -778,6 +778,14 @@ app.put('/api/admin/menus/:id', async (c) => {
       hidden !== undefined ? (hidden ? 1 : 0) : menu.hidden,
       id,
     ).run()
+    const newPath = path !== undefined ? (path || null) : menu.path
+    const newName = name !== undefined ? name.trim() : menu.name
+    if (menu.type === 'menu' && newPath === COURSE_MENU_PATH && newName !== menu.name) {
+      await db.prepare(`
+        INSERT INTO module_access (module_key, user_id, enabled, label, updated_at) VALUES (?, 0, 1, ?, datetime('now'))
+        ON CONFLICT(module_key, user_id) DO UPDATE SET label = excluded.label, updated_at = datetime('now')
+      `).bind(COURSE_MODULE_KEY, newName === COURSE_MODULE_DEFAULT_NAME ? null : newName).run()
+    }
     return c.json(ok(null))
   } catch (e: any) {
     return c.json(err('保存失败，可能是同一目录下已经有同名同类型的菜单了'))
@@ -869,6 +877,7 @@ const EN_MODULES = [
   { key: 'en_speak', name: '口语评分', icon: 'mic' },
   { key: 'en_article', name: '美文鉴赏', icon: 'book' },
   { key: 'en_articleDict', name: '美文听写', icon: 'keyboard' },
+  { key: 'en_course', name: '课程', icon: 'book' },
 ]
 const JA_MODULES = [
   { key: 'ja_word', name: '单词', icon: 'book' },
@@ -890,6 +899,10 @@ const LANG_KEYS = [
   { key: 'lang_en', lang: 'en', name: '英语' },
   { key: 'lang_ja', lang: 'ja', name: '日语' },
 ]
+// 「课程」模块 ↔ 后台菜单 path=courses 名字双向同步
+const COURSE_MODULE_KEY = 'en_course'
+const COURSE_MODULE_DEFAULT_NAME = '课程'
+const COURSE_MENU_PATH = 'courses'
 const ALL_MODULE_KEYS = [...EN_MODULES, ...JA_MODULES].map(m => m.key)
 const ALL_TOGGLE_KEYS = [...ALL_MODULE_KEYS, ...LANG_KEYS.map(l => l.key)]
 
@@ -934,6 +947,13 @@ app.put('/api/admin/module-access', async (c) => {
       (typeof m.icon === 'string' && ICON_KEY_RE.test(m.icon)) ? m.icon : null,
       Number.isInteger(m.sortOrder) && m.sortOrder >= 0 && m.sortOrder < 1000 ? m.sortOrder : null,
     )))
+  // 前台「课程」模块和后台左侧「课程」菜单是同一个东西，名字保持一致：这里改了模块名，菜单跟着改
+  // （菜单管理里改菜单名，反过来也会同步模块名，见 PUT /api/admin/menus/:id）
+  const courseItem = items.find((m: any) => m.key === COURSE_MODULE_KEY)
+  if (courseItem) {
+    const name = (typeof courseItem.name === 'string' && courseItem.name.trim()) || COURSE_MODULE_DEFAULT_NAME
+    await db.prepare("UPDATE menus SET name = ? WHERE type = 'menu' AND path = ?").bind(name, COURSE_MENU_PATH).run()
+  }
   return c.json(ok(null))
 })
 
@@ -1234,6 +1254,91 @@ app.get('/api/en/word-categories', async (c) => {
       ORDER BY wc.name
     `).all()
     return c.json(ok({ categories: (results as any[]).map(r => ({ category: r.category, count: r.n })) }))
+  } catch (e: any) {
+    return c.json(err('服务器错误：' + e.message))
+  }
+})
+
+// 课程词表（老师课文单词）：课程 → 课 两层，课里只存单词 id（引用 en_words，不搬动单词）。
+// 前台单词数据本来就整表拉过（/api/en/words），这里只给结构 + 每课的 word_ids（按导入顺序），
+// 前台自己按 id 去对应单词。每课还带 sentence_ids（引用的听写句子，课文顺序）给老师课程模块算进度。
+// 只返回启用的课程/课，且课里至少有一个单词或一句句子
+app.get('/api/en/word-courses', async (c) => {
+  try {
+    const db = c.env.kanji_quest_db
+    const [{ results: courses }, { results: lessons }, { results: items }, { results: sItems }] = await Promise.all([
+      db.prepare('SELECT id, name FROM en_word_courses WHERE enabled = 1 ORDER BY sort_order, id').all(),
+      db.prepare('SELECT id, course_id, name FROM en_word_lessons WHERE enabled = 1 ORDER BY sort_order, id').all(),
+      db.prepare(`
+        SELECT li.lesson_id, li.word_id FROM en_word_lesson_items li
+        JOIN en_words w ON w.id = li.word_id
+        ORDER BY li.lesson_id, li.sort_order, li.created_at
+      `).all(),
+      db.prepare(`
+        SELECT ls.lesson_id, ls.sentence_id FROM en_lesson_sentences ls
+        JOIN en_sentences s ON s.id = ls.sentence_id
+        ORDER BY ls.lesson_id, ls.sort_order, ls.created_at
+      `).all(),
+    ])
+    const idsByLesson = new Map<number, number[]>()
+    for (const it of items as any[]) {
+      if (!idsByLesson.has(it.lesson_id)) idsByLesson.set(it.lesson_id, [])
+      idsByLesson.get(it.lesson_id)!.push(it.word_id)
+    }
+    const sIdsByLesson = new Map<number, number[]>()
+    for (const it of sItems as any[]) {
+      if (!sIdsByLesson.has(it.lesson_id)) sIdsByLesson.set(it.lesson_id, [])
+      sIdsByLesson.get(it.lesson_id)!.push(it.sentence_id)
+    }
+    const list = (courses as any[]).map(co => ({
+      id: co.id,
+      name: co.name,
+      lessons: (lessons as any[])
+        .filter(l => l.course_id === co.id && (idsByLesson.has(l.id) || sIdsByLesson.has(l.id)))
+        .map(l => ({ id: l.id, name: l.name, word_ids: idsByLesson.get(l.id) || [], sentence_ids: sIdsByLesson.get(l.id) || [] })),
+    })).filter(co => co.lessons.length > 0)
+    return c.json(ok({ courses: list }))
+  } catch (e: any) {
+    return c.json(err('服务器错误：' + e.message))
+  }
+})
+
+// 课程句子（老师课程模块的听写/口语）：结构跟 /api/en/word-courses 一样，但给的是每课的
+// sentence_ids（课文顺序），外加这些句子的完整数据——课里的句子都是引用的听写句子，口语页本身只拉
+// mode=speak 的句子，所以句子数据也从这里给。
+// 只返回启用的课程/课，且课里至少有一句
+app.get('/api/en/course-sentences', async (c) => {
+  try {
+    const db = c.env.kanji_quest_db
+    const [{ results: courses }, { results: lessons }, { results: items }] = await Promise.all([
+      db.prepare('SELECT id, name FROM en_word_courses WHERE enabled = 1 ORDER BY sort_order, id').all(),
+      db.prepare('SELECT id, course_id, name FROM en_word_lessons WHERE enabled = 1 ORDER BY sort_order, id').all(),
+      db.prepare(`
+        SELECT ls.lesson_id, s.id, s.sentence, s.meaning_cn, s.phonetic, s.difficulty, s.category, s.has_audio, s.structure, s.updated_at
+        FROM en_lesson_sentences ls JOIN en_sentences s ON s.id = ls.sentence_id
+        ORDER BY ls.lesson_id, ls.sort_order, ls.created_at
+      `).all(),
+    ])
+    const idsByLesson = new Map<number, number[]>()
+    const sentences = new Map<number, any>()
+    for (const it of items as any[]) {
+      if (!idsByLesson.has(it.lesson_id)) idsByLesson.set(it.lesson_id, [])
+      idsByLesson.get(it.lesson_id)!.push(it.id)
+      if (!sentences.has(it.id)) {
+        const { lesson_id, ...s } = it
+        sentences.set(it.id, s)
+      }
+    }
+    const list = (courses as any[]).map(co => ({
+      id: co.id,
+      name: co.name,
+      lessons: (lessons as any[])
+        .filter(l => l.course_id === co.id && idsByLesson.has(l.id))
+        .map(l => ({ id: l.id, name: l.name, sentence_ids: idsByLesson.get(l.id) })),
+    })).filter(co => co.lessons.length > 0)
+    // 只给可见课里用到的句子
+    const used = new Set(list.flatMap(co => co.lessons.flatMap(l => l.sentence_ids as number[])))
+    return c.json(ok({ courses: list, sentences: [...sentences.values()].filter(s => used.has(s.id)) }))
   } catch (e: any) {
     return c.json(err('服务器错误：' + e.message))
   }
@@ -1967,7 +2072,7 @@ app.get('/api/roots', async (c) => {
 app.get('/api/roots/:id', async (c) => {
   try {
     const unit = await c.env.kanji_quest_db.prepare(
-      'SELECT id, root, meaning_cn, memory_tip, sort_order FROM root_units WHERE id = ?'
+      'SELECT id, root, meaning_cn, memory_tip, sort_order, frequency FROM root_units WHERE id = ?'
     ).bind(c.req.param('id')).first() as any
     if (!unit) return c.json(err('词根不存在', 404))
     const { results } = await c.env.kanji_quest_db.prepare(
@@ -2636,7 +2741,10 @@ app.put('/api/admin/sentences/:id', async (c) => {
 
 app.delete('/api/admin/sentences/:id', async (c) => {
   if (!await requireAdminPermission(c, 'content:write')) return c.json(err('无权限', 403))
-  await c.env.kanji_quest_db.prepare('DELETE FROM en_sentences WHERE id = ?').bind(c.req.param('id')).run()
+  await c.env.kanji_quest_db.batch([
+    c.env.kanji_quest_db.prepare('DELETE FROM en_sentences WHERE id = ?').bind(c.req.param('id')),
+    c.env.kanji_quest_db.prepare('DELETE FROM en_lesson_sentences WHERE sentence_id = ?').bind(c.req.param('id')),
+  ])
   return c.json(ok(null))
 })
 
@@ -2646,7 +2754,8 @@ app.post('/api/admin/sentences/batch-delete', async (c) => {
   const ids = Array.isArray(b.ids) ? b.ids.filter((n: any) => Number.isInteger(n)) : []
   if (!ids.length) return c.json(err('没有要删除的句子'))
   const stmt = c.env.kanji_quest_db.prepare('DELETE FROM en_sentences WHERE id = ?')
-  await c.env.kanji_quest_db.batch(ids.map((id: number) => stmt.bind(id)))
+  const stmtLinks = c.env.kanji_quest_db.prepare('DELETE FROM en_lesson_sentences WHERE sentence_id = ?')
+  await c.env.kanji_quest_db.batch(ids.flatMap((id: number) => [stmt.bind(id), stmtLinks.bind(id)]))
   return c.json(ok({ deleted: ids.length }))
 })
 
@@ -2908,6 +3017,7 @@ app.post('/api/admin/sentences/:id/audio', async (c) => {
     // 顺手把这句话缺的音标也补上——这个功能是后加的，音标字段一直是空的老句子，
     // 点一下"重新生成"（本来就是要重新弄音频）正好把音标也一起补齐，不用管理员再单独点一次
     let phonetic = row.phonetic
+    // 课程句子在口语页也会用到，一样补音标
     if (row.mode === 'speak' && !phonetic) {
       phonetic = (await generateSentencePhonetic(c.env, row.sentence)) || null
     }
@@ -3006,8 +3116,9 @@ app.get('/api/admin/words', async (c) => {
 
   const total = await db.prepare(`SELECT COUNT(*) n FROM en_words ${whereSql}`).bind(...args).first() as any
   const { results } = await db.prepare(
-    `SELECT * FROM en_words ${whereSql} ORDER BY id DESC LIMIT ? OFFSET ?`
-  ).bind(...args, pageSize, offset).all()
+    // 有搜索词时，跟搜索词完全一样的那个词排最前面（课程页搜词、单词列表都更好找）
+    `SELECT * FROM en_words ${whereSql} ORDER BY ${search ? "(word = ? COLLATE NOCASE) DESC, " : ""}id DESC LIMIT ? OFFSET ?`
+  ).bind(...args, ...(search ? [search] : []), pageSize, offset).all()
   const list = (results as any[]).map(r => ({ ...r, word_forms: r.word_forms ? JSON.parse(r.word_forms as string) : [] }))
 
   return c.json(ok({ list, total: total.n || 0, page, pageSize }))
@@ -3066,6 +3177,219 @@ app.delete('/api/admin/word-categories/:id', async (c) => {
   // 删除分类不删单词，只是把这些单词退回"未分类"
   await c.env.kanji_quest_db.prepare('UPDATE en_words SET category=NULL WHERE category=?').bind(row.name).run()
   await c.env.kanji_quest_db.prepare('DELETE FROM en_word_categories WHERE id=?').bind(id).run()
+  return c.json(ok(null))
+})
+
+// -- 课程词表管理：课程 → 课 → 单词（引用 en_words.id，按导入顺序排）--
+app.get('/api/admin/word-courses', async (c) => {
+  if (!await requireAdminPermission(c, 'content:read')) return c.json(err('无权限', 403))
+  const db = c.env.kanji_quest_db
+  const [{ results: courses }, { results: lessons }] = await Promise.all([
+    db.prepare('SELECT id, name, enabled, sort_order FROM en_word_courses ORDER BY sort_order, id').all(),
+    db.prepare(`
+      SELECT l.id, l.course_id, l.name, l.enabled, l.sort_order,
+             (SELECT COUNT(*) FROM en_word_lesson_items li JOIN en_words w ON w.id = li.word_id WHERE li.lesson_id = l.id) word_count,
+             (SELECT COUNT(*) FROM en_lesson_sentences ls JOIN en_sentences s ON s.id = ls.sentence_id WHERE ls.lesson_id = l.id) sentence_count
+      FROM en_word_lessons l ORDER BY l.sort_order, l.id
+    `).all(),
+  ])
+  const list = (courses as any[]).map(co => ({ ...co, lessons: (lessons as any[]).filter(l => l.course_id === co.id) }))
+  return c.json(ok({ courses: list }))
+})
+
+app.post('/api/admin/word-courses', async (c) => {
+  if (!await requireAdminPermission(c, 'content:write')) return c.json(err('无权限', 403))
+  const name = String((await c.req.json()).name || '').trim()
+  if (!name) return c.json(err('课程名不能为空'))
+  const db = c.env.kanji_quest_db
+  const max = await db.prepare('SELECT COALESCE(MAX(sort_order), 0) m FROM en_word_courses').first() as any
+  const r = await db.prepare('INSERT INTO en_word_courses (name, sort_order) VALUES (?, ?)').bind(name, (max?.m || 0) + 1).run()
+  return c.json(ok({ id: r.meta.last_row_id }))
+})
+
+app.put('/api/admin/word-courses/:id', async (c) => {
+  if (!await requireAdminPermission(c, 'content:write')) return c.json(err('无权限', 403))
+  const id = c.req.param('id')
+  const b = await c.req.json()
+  const db = c.env.kanji_quest_db
+  const row = await db.prepare('SELECT name, enabled FROM en_word_courses WHERE id = ?').bind(id).first() as any
+  if (!row) return c.json(err('课程不存在', 404))
+  const name = typeof b.name === 'string' && b.name.trim() ? b.name.trim() : row.name
+  const enabled = typeof b.enabled === 'boolean' ? (b.enabled ? 1 : 0) : row.enabled
+  await db.prepare('UPDATE en_word_courses SET name = ?, enabled = ? WHERE id = ?').bind(name, enabled, id).run()
+  return c.json(ok(null))
+})
+
+// 删课程连带删它下面的课和课里的单词引用——单词本身（en_words）和学习进度都不动
+app.delete('/api/admin/word-courses/:id', async (c) => {
+  if (!await requireAdminPermission(c, 'content:write')) return c.json(err('无权限', 403))
+  const id = c.req.param('id')
+  const db = c.env.kanji_quest_db
+  await db.batch([
+    db.prepare('DELETE FROM en_word_lesson_items WHERE lesson_id IN (SELECT id FROM en_word_lessons WHERE course_id = ?)').bind(id),
+    db.prepare('DELETE FROM en_lesson_sentences WHERE lesson_id IN (SELECT id FROM en_word_lessons WHERE course_id = ?)').bind(id),
+    db.prepare('DELETE FROM en_word_lessons WHERE course_id = ?').bind(id),
+    db.prepare('DELETE FROM en_word_courses WHERE id = ?').bind(id),
+  ])
+  return c.json(ok(null))
+})
+
+app.post('/api/admin/word-courses/:id/lessons', async (c) => {
+  if (!await requireAdminPermission(c, 'content:write')) return c.json(err('无权限', 403))
+  const courseId = c.req.param('id')
+  const name = String((await c.req.json()).name || '').trim()
+  if (!name) return c.json(err('课名不能为空'))
+  const db = c.env.kanji_quest_db
+  const course = await db.prepare('SELECT id FROM en_word_courses WHERE id = ?').bind(courseId).first()
+  if (!course) return c.json(err('课程不存在', 404))
+  const max = await db.prepare('SELECT COALESCE(MAX(sort_order), 0) m FROM en_word_lessons WHERE course_id = ?').bind(courseId).first() as any
+  const r = await db.prepare('INSERT INTO en_word_lessons (course_id, name, sort_order) VALUES (?, ?, ?)').bind(courseId, name, (max?.m || 0) + 1).run()
+  return c.json(ok({ id: r.meta.last_row_id }))
+})
+
+app.put('/api/admin/word-lessons/:id', async (c) => {
+  if (!await requireAdminPermission(c, 'content:write')) return c.json(err('无权限', 403))
+  const id = c.req.param('id')
+  const b = await c.req.json()
+  const db = c.env.kanji_quest_db
+  const row = await db.prepare('SELECT name, enabled FROM en_word_lessons WHERE id = ?').bind(id).first() as any
+  if (!row) return c.json(err('课不存在', 404))
+  const name = typeof b.name === 'string' && b.name.trim() ? b.name.trim() : row.name
+  const enabled = typeof b.enabled === 'boolean' ? (b.enabled ? 1 : 0) : row.enabled
+  await db.prepare('UPDATE en_word_lessons SET name = ?, enabled = ? WHERE id = ?').bind(name, enabled, id).run()
+  return c.json(ok(null))
+})
+
+app.delete('/api/admin/word-lessons/:id', async (c) => {
+  if (!await requireAdminPermission(c, 'content:write')) return c.json(err('无权限', 403))
+  const id = c.req.param('id')
+  const db = c.env.kanji_quest_db
+  await db.batch([
+    db.prepare('DELETE FROM en_word_lesson_items WHERE lesson_id = ?').bind(id),
+    db.prepare('DELETE FROM en_lesson_sentences WHERE lesson_id = ?').bind(id),
+    db.prepare('DELETE FROM en_word_lessons WHERE id = ?').bind(id),
+  ])
+  return c.json(ok(null))
+})
+
+// 课程页"从单词库添加"：一次投多个词一起查。按换行/逗号/顿号/分号切成多个词条，
+// 每个词条返回精确匹配（大小写不敏感）+ 少量包含匹配；带空格的词条先按整个短语精确找，找不到再按空格拆开逐个找
+app.post('/api/admin/words/match', async (c) => {
+  if (!await requireAdminPermission(c, 'content:read')) return c.json(err('无权限', 403))
+  const b = await c.req.json()
+  const category = String(b.category || '')
+  const raw: string[] = (Array.isArray(b.terms) ? b.terms : String(b.text || '').split(/[\n\r,，;；、\t]+/))
+    .map((s: any) => String(s).trim()).filter(Boolean)
+  const db = c.env.kanji_quest_db
+  const cols = 'id, word, phonetic, pos, meaning_cn, category'
+  const catSql = category ? ' AND category = ?' : ''
+  const catArgs = category ? [category] : []
+  const exactOf = async (t: string) =>
+    await db.prepare(`SELECT ${cols} FROM en_words WHERE word = ? COLLATE NOCASE${catSql} LIMIT 1`).bind(t, ...catArgs).first() as any
+  const terms: string[] = []
+  const seen = new Set<string>()
+  const push = (t: string) => { const k = t.toLowerCase(); if (!seen.has(k)) { seen.add(k); terms.push(t) } }
+  for (const t of raw) {
+    if (/\s/.test(t) && !(await exactOf(t))) t.split(/\s+/).filter(Boolean).forEach(push)
+    else push(t)
+  }
+  const list = terms.slice(0, 60)
+  const groups = await Promise.all(list.map(async (term) => {
+    const exact = await exactOf(term)
+    const { results } = await db.prepare(
+      `SELECT ${cols} FROM en_words WHERE word LIKE ? AND word <> ? COLLATE NOCASE${catSql} ORDER BY LENGTH(word), word LIMIT 5`
+    ).bind(`%${term}%`, term, ...catArgs).all()
+    return { term, exact: exact || null, similar: results }
+  }))
+  return c.json(ok({ groups, truncated: terms.length > list.length }))
+})
+
+app.get('/api/admin/word-lessons/:id/words', async (c) => {
+  if (!await requireAdminPermission(c, 'content:read')) return c.json(err('无权限', 403))
+  const { results } = await c.env.kanji_quest_db.prepare(`
+    SELECT w.id, w.word, w.phonetic, w.pos, w.meaning_cn, w.category, w.has_audio
+    FROM en_word_lesson_items li JOIN en_words w ON w.id = li.word_id
+    WHERE li.lesson_id = ?
+    ORDER BY li.sort_order, li.created_at
+  `).bind(c.req.param('id')).all()
+  return c.json(ok({ list: results }))
+})
+
+// 把一批已有单词加进某一课：按传进来的顺序接在这一课现有单词后面；已经在这一课里的跳过
+// （INSERT OR IGNORE，不改它原来的位置），不存在的单词 id 也跳过
+app.post('/api/admin/word-lessons/:id/words', async (c) => {
+  if (!await requireAdminPermission(c, 'content:write')) return c.json(err('无权限', 403))
+  const lessonId = Number(c.req.param('id'))
+  const b = await c.req.json()
+  const ids = [...new Set((Array.isArray(b.word_ids) ? b.word_ids : []).map(Number).filter((n: number) => Number.isInteger(n) && n > 0))] as number[]
+  if (!ids.length) return c.json(err('没有要加入的单词'))
+  const db = c.env.kanji_quest_db
+  const lesson = await db.prepare('SELECT id FROM en_word_lessons WHERE id = ?').bind(lessonId).first()
+  if (!lesson) return c.json(err('课不存在', 404))
+  const ph = ids.map(() => '?').join(',')
+  const [{ results: existWords }, { results: already }, max] = await Promise.all([
+    db.prepare(`SELECT id FROM en_words WHERE id IN (${ph})`).bind(...ids).all(),
+    db.prepare(`SELECT word_id FROM en_word_lesson_items WHERE lesson_id = ? AND word_id IN (${ph})`).bind(lessonId, ...ids).all(),
+    db.prepare('SELECT COALESCE(MAX(sort_order), 0) m FROM en_word_lesson_items WHERE lesson_id = ?').bind(lessonId).first() as Promise<any>,
+  ])
+  const valid = new Set((existWords as any[]).map(r => r.id))
+  const skip = new Set((already as any[]).map(r => r.word_id))
+  const todo = ids.filter(id => valid.has(id) && !skip.has(id))
+  if (todo.length) {
+    const stmt = db.prepare('INSERT OR IGNORE INTO en_word_lesson_items (lesson_id, word_id, sort_order) VALUES (?, ?, ?)')
+    await db.batch(todo.map((id, i) => stmt.bind(lessonId, id, (max?.m || 0) + i + 1)))
+  }
+  return c.json(ok({ added: todo.length, already: skip.size }))
+})
+
+app.delete('/api/admin/word-lessons/:id/words/:wordId', async (c) => {
+  if (!await requireAdminPermission(c, 'content:write')) return c.json(err('无权限', 403))
+  await c.env.kanji_quest_db.prepare('DELETE FROM en_word_lesson_items WHERE lesson_id = ? AND word_id = ?')
+    .bind(c.req.param('id'), c.req.param('wordId')).run()
+  return c.json(ok(null))
+})
+
+// -- 课程句子：只引用听写句子库（mode=listen）里的句子，按勾选顺序接在这一课后面 --
+app.post('/api/admin/word-lessons/:id/sentences', async (c) => {
+  if (!await requireAdminPermission(c, 'content:write')) return c.json(err('无权限', 403))
+  const lessonId = Number(c.req.param('id'))
+  const b = await c.req.json()
+  const ids = [...new Set((Array.isArray(b.sentence_ids) ? b.sentence_ids : []).map(Number).filter((n: number) => Number.isInteger(n) && n > 0))] as number[]
+  if (!ids.length) return c.json(err('没有要加入的句子'))
+  const db = c.env.kanji_quest_db
+  const lesson = await db.prepare('SELECT id FROM en_word_lessons WHERE id = ?').bind(lessonId).first()
+  if (!lesson) return c.json(err('课不存在', 404))
+  const ph = ids.map(() => '?').join(',')
+  const [{ results: valid }, { results: already }, max] = await Promise.all([
+    db.prepare(`SELECT id FROM en_sentences WHERE mode = 'listen' AND id IN (${ph})`).bind(...ids).all(),
+    db.prepare(`SELECT sentence_id FROM en_lesson_sentences WHERE lesson_id = ? AND sentence_id IN (${ph})`).bind(lessonId, ...ids).all(),
+    db.prepare('SELECT COALESCE(MAX(sort_order), 0) m FROM en_lesson_sentences WHERE lesson_id = ?').bind(lessonId).first() as Promise<any>,
+  ])
+  const ok_ = new Set((valid as any[]).map(r => r.id))
+  const skip = new Set((already as any[]).map(r => r.sentence_id))
+  const todo = ids.filter(id => ok_.has(id) && !skip.has(id))
+  if (todo.length) {
+    const stmt = db.prepare('INSERT OR IGNORE INTO en_lesson_sentences (lesson_id, sentence_id, sort_order) VALUES (?, ?, ?)')
+    await db.batch(todo.map((id, i) => stmt.bind(lessonId, id, (max?.m || 0) + i + 1)))
+  }
+  return c.json(ok({ added: todo.length, already: ids.filter(id => skip.has(id)).length }))
+})
+
+app.get('/api/admin/word-lessons/:id/sentences', async (c) => {
+  if (!await requireAdminPermission(c, 'content:read')) return c.json(err('无权限', 403))
+  const { results } = await c.env.kanji_quest_db.prepare(`
+    SELECT s.id, s.sentence, s.meaning_cn, s.phonetic, s.category, s.mode, s.has_audio, s.updated_at
+    FROM en_lesson_sentences ls JOIN en_sentences s ON s.id = ls.sentence_id
+    WHERE ls.lesson_id = ?
+    ORDER BY ls.sort_order, ls.created_at
+  `).bind(c.req.param('id')).all()
+  return c.json(ok({ list: results }))
+})
+
+app.delete('/api/admin/word-lessons/:id/sentences/:sentenceId', async (c) => {
+  if (!await requireAdminPermission(c, 'content:write')) return c.json(err('无权限', 403))
+  const db = c.env.kanji_quest_db
+  await db.prepare('DELETE FROM en_lesson_sentences WHERE lesson_id = ? AND sentence_id = ?').bind(c.req.param('id'), c.req.param('sentenceId')).run()
   return c.json(ok(null))
 })
 
@@ -3180,7 +3504,10 @@ app.put('/api/admin/words/:id', async (c) => {
 
 app.delete('/api/admin/words/:id', async (c) => {
   if (!await requireAdminPermission(c, 'content:write')) return c.json(err('无权限', 403))
-  await c.env.kanji_quest_db.prepare('DELETE FROM en_words WHERE id = ?').bind(c.req.param('id')).run()
+  await c.env.kanji_quest_db.batch([
+    c.env.kanji_quest_db.prepare('DELETE FROM en_words WHERE id = ?').bind(c.req.param('id')),
+    c.env.kanji_quest_db.prepare('DELETE FROM en_word_lesson_items WHERE word_id = ?').bind(c.req.param('id')),
+  ])
   return c.json(ok(null))
 })
 
@@ -3190,7 +3517,8 @@ app.post('/api/admin/words/batch-delete', async (c) => {
   const ids = Array.isArray(b.ids) ? b.ids.filter((n: any) => Number.isInteger(n)) : []
   if (!ids.length) return c.json(err('没有要删除的单词'))
   const stmt = c.env.kanji_quest_db.prepare('DELETE FROM en_words WHERE id = ?')
-  await c.env.kanji_quest_db.batch(ids.map((id: number) => stmt.bind(id)))
+  const stmtItems = c.env.kanji_quest_db.prepare('DELETE FROM en_word_lesson_items WHERE word_id = ?')
+  await c.env.kanji_quest_db.batch(ids.flatMap((id: number) => [stmt.bind(id), stmtItems.bind(id)]))
   return c.json(ok({ deleted: ids.length }))
 })
 
@@ -4470,11 +4798,12 @@ app.post('/api/admin/words/lookup', async (c) => {
   const db = c.env.kanji_quest_db
   const placeholders = results.map(() => '?').join(',')
   const existingRows = results.length
-    ? await db.prepare(`SELECT word FROM en_words WHERE word COLLATE NOCASE IN (${placeholders})`)
+    ? await db.prepare(`SELECT id, word FROM en_words WHERE word COLLATE NOCASE IN (${placeholders})`)
         .bind(...results.map(r => r.word)).all()
     : { results: [] }
-  const existingSet = new Set((existingRows.results as any[]).map(r => String(r.word).toLowerCase()))
-  const withExists = results.map(r => ({ ...r, exists: existingSet.has(r.word.toLowerCase()) }))
+  // existing_id：查词导入选了"加入课程"时，已经在库里的词不再跳过，而是直接按这个 id 加进那一课
+  const existingMap = new Map((existingRows.results as any[]).map(r => [String(r.word).toLowerCase(), r.id]))
+  const withExists = results.map(r => ({ ...r, exists: existingMap.has(r.word.toLowerCase()), existing_id: existingMap.get(r.word.toLowerCase()) || null }))
 
   return c.json(ok({ words: withExists }))
 })
