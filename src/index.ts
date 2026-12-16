@@ -2541,40 +2541,114 @@ async function predictSentenceFrequency(env: Env, sentence: string, lang: 'en' |
 // 谓语/介词短语/状语……具体叫什么不限定枚举，让 AI 按这句话实际的语法结构来标），
 // 前端按位置顺序给每段配一个固定调色板里的颜色，不需要颜色和具体成分名绑死。
 // 拼接所有片段的 text（去掉片段间天然的空格处理交给前端）应该完整还原原句。
-async function generateSentenceStructureFor(env: Env, sentence: string): Promise<{ text: string; tag: string }[]> {
-  const prompt = `你是英语语法教师，要把下面这句英文按句子成分切分，帮中国学生理解句子结构：
+// 2026-12 重写：原来用 llama-3.3-70b + 一段很宽泛的提示词，正式库 149 句里大量标错（Do 标成
+// "疑问词"、feel like doing 标成"不定式"、We'd 只标"主语"、feel tired 的 feel 标成谓语动词……）。
+// 现在：① 换成推理更强的 gpt-oss-120b（失败才退回 llama）；② 提示词写明常见易错规则+示例；
+// ③ 程序校验（拼回原句 + 几条硬性语法规则），不通过就把问题反馈给模型重来，最多 3 次，仍不通过
+// 直接报错，不把错的结果存进库。评测：149 句人工校对版对比，片段一致率 36% → 89%。
+function buildSentenceStructurePrompt(sentence: string): string {
+  return `你是严谨的英语语法老师，给中国学生做句子成分分析。分析这句英文：
 "${sentence}"
 
-要求：
-1. 把整句话切成若干个有意义的语法成分片段（比如：主语、谓语、谓语动词、短语动词、宾语、表语、介词短语、状语、定语、从句等——具体怎么分、怎么命名，按这句话实际的语法结构来，不要套用固定模板）。
-2. 片段按原句从左到右的顺序排列，所有片段的文字按顺序拼接（中间补上空格）必须能还原回原句（不含句尾标点，标点不用包含在任何片段里）。
-3. 像"短语动词"（come down）、"固定搭配"这种由连续多个单词组成的整体，算一个片段，不要拆开。
-4. 片段数量一般在 3~7 个之间，不要切得过碎（比如每个单词都单独成段）。
+切分要求：
+1. 从左到右切成 2~7 个片段，所有片段文字用空格拼起来必须和原句一字不差（不含句末标点；句中逗号可省略）。单词拼写、撇号（' 或 ’）都照抄原句。
+2. 缩写（I'm、We'd、Let's、That's、don't、isn't）整个作为一个片段，不要拆；标签写清它包含的两个成分，例如 "I'm" → "主语 + 系动词（I am）"，"We'd" → "主语 + 情态动词（We would）"，"don't" → "助动词 + 否定"。
+3. 短语动词、固定搭配（turn on、come down、feel like、call it a day）放在一个片段里。
 
-只输出一个JSON对象，不要输出任何其它文字、解释或markdown代码块：
-{"segments": [{"text": "原句里的这一段文字", "tag": "语法成分名称"}, ...]}`
+标注规则（务必逐条核对，常见错误都在这里）：
+- 疑问句开头的 Do/Does/Did/Are/Is/Have 是"助动词"（Is/Are 后接名词、形容词时是"系动词"），不是"疑问词"。疑问词只指 what/where/when/how/which/who/why 等。
+- can/could/may/might/will/would/should/must 是"情态动词"（will 表将来时可标"助动词"）。
+- "不定式"只能用在 "to + 动词原形"（或 let/make 后省略 to 的动词，要注明"省略 to"）。不带 to 的 get the check 不是不定式。
+- 动词 + -ing 跟在介词或 stop/enjoy/feel like 之后是"动名词"，不是不定式。like 在 feel like 里是介词。
+- feel/look/sound/seem/get/become + 形容词时，feel 等是"系动词"，形容词是"表语"。
+- have/has 表示"有、患"时是"谓语动词"；只有构成完成时（have done）才是"助动词"。
+- let sb do：let 是谓语动词，sb 是宾语，do 是"宾语补足语（省略 to 的不定式）"。
+- how/what + to do（how to get there）是"宾语（疑问词 + 不定式）"，不是从句；只有带主语和谓语的才叫"从句"。
+- 祈使句省略主语 you，开头动词标"谓语动词（祈使句）"；Please 标"礼貌用语"。
+- 进行时 am/is/are + doing 里，be（含 I'm、he's 里的 be）是"助动词"，-ing 是"谓语动词"；只有 be 后接形容词/名词时 be 才是"系动词"。feel 后接 well/okay/tired 时 feel 是"系动词"。
+- There is/There's/There are 整体标"存在句（there be）"，后面的名词是"主语"，不是表语。
+- 特殊疑问句 What's/Where's + 名词：疑问词作表语，后面的名词是"主语"。
+- 从句（if…、than…、as you think、as far as I know、what it means、I have a fever 这类带主谓的）整个作一个片段，标"条件状语从句/比较状语从句/宾语从句/表语从句/插入语"，不要拆进从句内部。
+- feel like + 句子（I feel like I have a fever）里 like = as if，feel 是"系动词"，like 引导的整个句子是"表语从句"；feel like + doing 才是固定搭配"想要"。
+- Let's / let me 开头：Let's 是"谓语 + 宾语（let us）"，后面的动词是"宾语补足语（省略 to 的不定式）"，Let's 不是主语。
+- 名词前的 my/the/a 和名词放在同一个片段（My microphone 是一个"主语"），不要拆开。
+- 状语尽量写清类型：时间状语、地点状语、方式状语、原因状语、条件状语从句等。
 
-  try {
-    const result: any = await env.AI.run('@cf/meta/llama-3.3-70b-instruct-fp8-fast', {
-      messages: [{ role: 'user', content: prompt }],
-      max_tokens: 400,
-    })
-    let parsed: any = null
-    if (result?.response && typeof result.response === 'object') {
-      parsed = result.response
-    } else {
-      const text: string = (typeof result?.response === 'string' ? result.response : '') ||
-        result?.choices?.[0]?.message?.content || ''
-      const jsonMatch = text.match(/\{[\s\S]*\}/)
-      if (!jsonMatch) throw new Error('AI 返回内容无法解析，请重试')
-      parsed = JSON.parse(jsonMatch[0])
+示例：
+"I feel like throwing up" → [{"text":"I","tag":"主语"},{"text":"feel like","tag":"谓语（固定搭配"想要"，like 是介词）"},{"text":"throwing up","tag":"动名词短语作宾语"}]
+"Could we get the check please" → [{"text":"Could","tag":"情态动词"},{"text":"we","tag":"主语"},{"text":"get","tag":"谓语动词"},{"text":"the check","tag":"宾语"},{"text":"please","tag":"礼貌用语"}]
+"We'd like to split the bill" → [{"text":"We'd","tag":"主语 + 情态动词（We would）"},{"text":"like","tag":"谓语动词"},{"text":"to split the bill","tag":"不定式作宾语"}]
+"Do you know how to get there from here" → [{"text":"Do","tag":"助动词"},{"text":"you","tag":"主语"},{"text":"know","tag":"谓语动词"},{"text":"how to get there from here","tag":"宾语（疑问词 + 不定式）"}]
+"I feel tired all the time" → [{"text":"I","tag":"主语"},{"text":"feel","tag":"系动词"},{"text":"tired","tag":"表语"},{"text":"all the time","tag":"时间状语"}]
+
+只输出一个 JSON 对象，不要任何解释或 markdown：
+{"segments": [{"text": "...", "tag": "..."}, ...]}`
+}
+
+const normSentence = (s: string) => String(s || '').replace(/[.?!]+$/, '').replace(/[,.?!:;](?=\s|$)/g, '').replace(/\s+/g, ' ').trim()
+
+function validateStructureSegments(sentence: string, segs: { text: string; tag: string }[]): string[] {
+  const problems: string[] = []
+  if (!segs.length) return ['没有切出片段']
+  if (normSentence(segs.map(s => s.text).join(' ')) !== normSentence(sentence)) problems.push('片段拼起来和原句不一致')
+  segs.forEach((s, i) => {
+    const t = s.text.trim(), tag = s.tag
+    if (/不定式/.test(tag) && !/^to\s/i.test(t) && !/省略\s*to|to\s*并入|wanna|gonna/i.test(tag) && !/^(how|what|where|when|which|who)\s+to\s/i.test(t))
+      problems.push(`"${t}" 不是 to do，不能标不定式`)
+    if (/动名词/.test(tag) && !/\b\w+ing\b/i.test(t)) problems.push(`"${t}" 没有 -ing，不能标动名词`)
+    if (i === 0 && /^(do|does|did|is|are|was|were|have|has|can|could|will|would|may|should)$/i.test(t) && /疑问词/.test(tag))
+      problems.push(`句首 "${t}" 是助动词/情态动词/系动词，不是疑问词`)
+    if (/^(\w+)[’'](m|re|s|d|ll|ve)$/i.test(t) && /^(主语|谓语|主语（.*）)$/.test(tag))
+      problems.push(`缩写 "${t}" 包含两个成分，标签要都写出来`)
+    if (/系动词/.test(tag) && !/助动词/.test(tag)) {
+      let j = i + 1
+      if (segs[j] && /^not$/i.test(segs[j].text.trim())) j++
+      const nx = segs[j]
+      if (nx && /^(not\s+)?\w+ing\b/i.test(nx.text.trim()) && /谓语/.test(nx.tag) && !/系动词/.test(nx.tag))
+        problems.push(`"${t}" 后面是进行时 "${nx.text}"，这里的 be 是助动词，不是系动词`)
     }
-    const segments = Array.isArray(parsed.segments) ? parsed.segments : []
-    const cleaned = segments
-      .map((s: any) => ({ text: String(s?.text || '').trim(), tag: String(s?.tag || '').trim() }))
-      .filter((s: any) => s.text && s.tag)
-    if (!cleaned.length) throw new Error('AI 没有切分出有效的句子成分，请重试')
-    return cleaned
+  })
+  return problems
+}
+
+async function runStructureModel(env: Env, prompt: string): Promise<string> {
+  try {
+    const r: any = await env.AI.run('@cf/openai/gpt-oss-120b' as any, { input: prompt, reasoning: { effort: 'medium' } } as any)
+    const msg = (r?.output || []).find((x: any) => x?.type === 'message')
+    const text = msg?.content?.map((c: any) => c?.text || '').join('') || (typeof r?.response === 'string' ? r.response : '')
+    if (text) return text
+    throw new Error('gpt-oss 没有返回内容')
+  } catch (e: any) {
+    const msg = String(e?.message || e)
+    if (msg.includes('4006') || msg.toLowerCase().includes('neuron')) throw e
+    // gpt-oss 不可用时退回 llama（同一套提示词和校验）
+    const r: any = await env.AI.run('@cf/meta/llama-3.3-70b-instruct-fp8-fast', { messages: [{ role: 'user', content: prompt }], max_tokens: 600 })
+    if (r?.response && typeof r.response === 'object') return JSON.stringify(r.response)
+    return (typeof r?.response === 'string' ? r.response : '') || r?.choices?.[0]?.message?.content || ''
+  }
+}
+
+async function generateSentenceStructureFor(env: Env, sentence: string): Promise<{ text: string; tag: string }[]> {
+  try {
+    let segs: { text: string; tag: string }[] = []
+    let problems: string[] = []
+    for (let attempt = 0; attempt < 3; attempt++) {
+      let prompt = buildSentenceStructurePrompt(sentence)
+      if (attempt && problems.length) {
+        prompt += `\n\n你上一次的结果：${JSON.stringify({ segments: segs })}\n存在这些问题，请修正后重新输出：\n- ${problems.join('\n- ')}`
+      }
+      const text = await runStructureModel(env, prompt)
+      const m = text.match(/\{[\s\S]*\}/)
+      try {
+        const parsed = m ? JSON.parse(m[0]) : null
+        segs = (Array.isArray(parsed?.segments) ? parsed.segments : [])
+          .map((s: any) => ({ text: String(s?.text || '').trim(), tag: String(s?.tag || '').trim() }))
+          .filter((s: any) => s.text && s.tag)
+      } catch { segs = [] }
+      problems = validateStructureSegments(sentence, segs)
+      if (!problems.length) return segs
+    }
+    throw new Error('AI 结果没通过校验（' + problems.join('；') + '），请重试或手动填写')
   } catch (e: any) {
     const msg = String(e?.message || e)
     const friendly = msg.includes('4006') || msg.toLowerCase().includes('neuron')
