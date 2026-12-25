@@ -165,3 +165,20 @@ dist
 .env*
 !.env.example
 .wrangler/
+
+# ── 本地跑出来的东西，不进版本库（2026-12-25）─────────────────────────
+# 注意：上面那段 "Logs" 是从 markdown 粘过来的，* 被吃成了 _（`_.log` 不是 `*.log`），
+# 所以日志一直没被忽略。这里重新写一遍，不动上面那些行。
+*.log
+*.progress.json
+
+# 一次性的数据脚本和导出：跑完就完事了，不是迁移，别跟 migrations/ 混为一谈
+backup_words_before_*.sql
+import_yuanyuan_*.sql
+words_current.sql
+yuanyuan_raw.json
+phonetic_fix_ids.json
+
+# 批量生成音频/句子时的中间产物
+scratch_*/
+.wrangler-preview/
