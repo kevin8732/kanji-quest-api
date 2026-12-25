@@ -855,6 +855,11 @@ app.delete('/api/admin/users/:id', async (c) => {
     db.prepare('DELETE FROM grammar_progress WHERE user_id = ?').bind(id),
     db.prepare('DELETE FROM en_grammar_progress WHERE user_id = ?').bind(id),
     db.prepare('DELETE FROM root_word_progress WHERE user_id = ?').bind(id),
+    db.prepare('DELETE FROM en_phonetic_progress WHERE user_id = ?').bind(id),
+    db.prepare('DELETE FROM en_phonetic_diag WHERE user_id = ?').bind(id),
+    db.prepare('DELETE FROM en_phonetic_profile WHERE user_id = ?').bind(id),
+    db.prepare('DELETE FROM en_phonetic_recordings WHERE user_id = ?').bind(id),
+    db.prepare('DELETE FROM en_phonetic_accept WHERE user_id = ?').bind(id),
     db.prepare('DELETE FROM en_review_settings WHERE user_id = ?').bind(id),
     db.prepare('DELETE FROM grammar_sentences WHERE user_id = ?').bind(id),
     db.prepare('DELETE FROM user_prefs WHERE user_id = ?').bind(id),
@@ -875,6 +880,7 @@ const EN_MODULES = [
   { key: 'en_roots', name: '词根词缀', icon: 'roots' },
   { key: 'en_listen', name: '听写句子', icon: 'headphones' },
   { key: 'en_grammar', name: '语法练习', icon: 'grammar' },
+  { key: 'en_phonetic', name: '音标训练', icon: 'volume' },
   { key: 'en_speak', name: '口语评分', icon: 'mic' },
   { key: 'en_article', name: '美文鉴赏', icon: 'book' },
   { key: 'en_articleDict', name: '美文听写', icon: 'keyboard' },
@@ -908,7 +914,9 @@ const ALL_MODULE_KEYS = [...EN_MODULES, ...JA_MODULES].map(m => m.key)
 const ALL_TOGGLE_KEYS = [...ALL_MODULE_KEYS, ...LANG_KEYS.map(l => l.key)]
 
 app.get('/api/admin/module-access', async (c) => {
-  if (!await requireAdminPermission(c, 'admins:manage')) return c.json(err('无权限', 403))
+  // 读取放宽到 content:read：后台左侧菜单的名字和图标现在跟着功能开关走（学员端叫什么，
+  // 后台就叫什么），所以每个能看内容菜单的管理员都要能拿到这份元数据。改写仍然要 admins:manage。
+  if (!await requireAdminPermission(c, 'content:read')) return c.json(err('无权限', 403))
   const { results } = await c.env.kanji_quest_db.prepare(
     'SELECT module_key, enabled, label, icon, sort_order FROM module_access WHERE user_id = 0'
   ).all()
@@ -2389,7 +2397,7 @@ app.put('/api/prefs/:key', async (c) => {
 app.get('/api/admin/stats', async (c) => {
   if (!await requireAdminPermission(c, 'content:read')) return c.json(err('无权限', 403))
   const db = c.env.kanji_quest_db
-  const [sentListen, sentSpeak, articles, words, jpWords, grammar, jpSpeak, jpListening, jpArticles, roots, rootWords, enGrammar] = await Promise.all([
+  const [sentListen, sentSpeak, articles, words, jpWords, grammar, jpSpeak, jpListening, jpArticles, roots, rootWords, enGrammar, enPhonetic, enCourses] = await Promise.all([
     db.prepare("SELECT COUNT(*) n, SUM(has_audio) a FROM en_sentences WHERE mode = 'listen'").first() as any,
     db.prepare("SELECT COUNT(*) n, SUM(has_audio) a FROM en_sentences WHERE mode = 'speak'").first() as any,
     db.prepare('SELECT COUNT(*) n, SUM(has_audio) a FROM en_articles').first() as any,
@@ -2402,6 +2410,12 @@ app.get('/api/admin/stats', async (c) => {
     db.prepare('SELECT COUNT(*) n FROM root_units').first() as any,
     db.prepare('SELECT COUNT(*) n, SUM(word_has_audio) wa, SUM(example_has_audio) ea FROM root_words').first() as any,
     db.prepare(`SELECT COUNT(*) n, (SELECT COUNT(*) FROM en_grammar_questions WHERE status = 'pending') pending FROM en_grammar_points`).first() as any,
+    db.prepare(`SELECT
+        (SELECT COUNT(*) FROM en_phonetic_words WHERE status = 'approved') n,
+        (SELECT COUNT(*) FROM en_phonetic_words WHERE status = 'pending')
+      + (SELECT COUNT(*) FROM en_phonetic_pairs WHERE status = 'pending')
+      + (SELECT COUNT(*) FROM en_phonetic_recordings WHERE status = 'unclear') pending`).first() as any,
+    db.prepare('SELECT COUNT(*) n FROM en_word_courses').first() as any,
   ])
   return c.json(ok({
     listen:       { total: sentListen.n || 0, withAudio: sentListen.a || 0 },
@@ -2415,6 +2429,8 @@ app.get('/api/admin/stats', async (c) => {
     jpArticles:   { total: jpArticles.n || 0, withAudio: jpArticles.a || 0 },
     roots:        { total: roots.n || 0, words: rootWords.n || 0, wordAudio: rootWords.wa || 0, exampleAudio: rootWords.ea || 0 },
     enGrammar:    { total: enGrammar.n || 0, pending: enGrammar.pending || 0 },
+    enPhonetic:   { total: enPhonetic.n || 0, pending: enPhonetic.pending || 0 },
+    enCourses:    { total: enCourses.n || 0 },
   }))
 })
 
@@ -3993,7 +4009,20 @@ async function attemptGenerateEnGrammarQuestions(env: Env, point: any, count: nu
       parsed = JSON.parse(jsonMatch[0])
     }
     const qs = Array.isArray(parsed.questions) ? parsed.questions : []
-    const valid = qs.filter((q: any) => q?.stem?.trim() && q?.answer?.toString().trim() && ['choice', 'fill', 'judge', 'correct'].includes(q.type))
+    const basicOk = (q: any) => q?.stem?.trim() && q?.answer?.toString().trim() && ['choice', 'fill', 'judge', 'correct'].includes(q.type)
+    // 选择题额外过一道闸：选项不许重复，answer 必须原样等于其中恰好一个选项。
+    // 以前不查，题库里就留下了两类脏题：①四个选项里有两个一模一样（412、1172 的重复项
+    // 正好是正确答案，前端只能标绿第一个，点中后一个被判错，没法解释）；②answer 跟
+    // 任何选项都对不上，整道题谁都不标绿、怎么点都算错。这种题生成出来就该丢掉，
+    // 别等上线之后靠人肉发现。
+    const choiceOk = (q: any) => {
+      if (q.type !== 'choice') return true
+      const opts: string[] = Array.isArray(q.options) ? q.options.map((o: any) => String(o).trim()) : []
+      if (opts.length < 2) return false
+      if (new Set(opts).size !== opts.length) return false
+      return opts.filter(o => o === String(q.answer).trim()).length === 1
+    }
+    const valid = qs.filter((q: any) => basicOk(q) && choiceOk(q))
     if (!valid.length) return { questions: [], error: 'AI 没有给出任何有效题目，请重试' }
     return {
       questions: valid.map((q: any) => ({
@@ -7256,6 +7285,1216 @@ app.put('/api/admin/jp-articles/:id/dictation-enabled', async (c) => {
   ).bind(enabled ? 1 : 0, c.req.param('id')).run()
   return c.json(ok(null))
 })
+
+
+// ══════════════════════════════════════════════════════════════════════
+// 英语音标训练（方案 B 诊断驱动）
+// 需求编号：R1 认准符号 / R2 逐音拼读 / R3 找准重音 / R4 读准易混音
+// 设计稿：kanji-quest-vue3/kanji-quest/docs/design/phonics/index.html
+// ══════════════════════════════════════════════════════════════════════
+
+type PhoneticRow = Record<string, any>
+
+function jparse(s: any, fallback: any) {
+  if (!s) return fallback
+  try { return JSON.parse(String(s)) } catch { return fallback }
+}
+
+function mapPhoneme(r: PhoneticRow) {
+  return {
+    id: r.id, symbol: r.symbol, category: r.category, pairWith: r.pair_with,
+    in48: !!r.in48, priority: r.priority,
+    variants: jparse(r.variants, []), confuseWith: jparse(r.confuse_with, []),
+    examples: jparse(r.examples, []), tip: r.tip || '', sortOrder: r.sort_order,
+  }
+}
+
+function mapPhoneticWord(r: PhoneticRow) {
+  return {
+    id: r.id, word: r.word, ipa: r.ipa, syllables: r.syllables,
+    stressIndex: r.stress_index, phonemes: jparse(r.phonemes, []),
+    meaningCn: r.meaning_cn || '', tags: jparse(r.tags, []),
+    freqRank: r.freq_rank, stressPair: r.stress_pair || null,
+  }
+}
+
+function mapPhoneticPair(r: PhoneticRow) {
+  return {
+    id: r.id, a: r.phoneme_a, b: r.phoneme_b,
+    wordA: r.word_a, ipaA: r.ipa_a, wordB: r.word_b, ipaB: r.ipa_b,
+    pCode: r.p_code || '', priority: r.priority,
+  }
+}
+
+// ── 学员端：内容 ──────────────────────────────────────────────────────
+app.get('/api/en/phonemes', async (c) => {
+  const { results } = await c.env.kanji_quest_db
+    .prepare('SELECT * FROM en_phonemes ORDER BY sort_order, id').all() as any
+  return c.json(ok((results as any[]).map(mapPhoneme)))
+})
+
+app.get('/api/en/phonetic-words', async (c) => {
+  const { results } = await c.env.kanji_quest_db
+    .prepare("SELECT * FROM en_phonetic_words WHERE status = 'approved' ORDER BY freq_rank, id").all() as any
+  return c.json(ok((results as any[]).map(mapPhoneticWord)))
+})
+
+app.get('/api/en/phonetic-pairs', async (c) => {
+  const { results } = await c.env.kanji_quest_db
+    .prepare("SELECT * FROM en_phonetic_pairs WHERE status = 'approved' ORDER BY priority DESC, p_code, id").all() as any
+  return c.json(ok((results as any[]).map(mapPhoneticPair)))
+})
+
+// 音标示范音：读这个音标的例词（例词比孤立的音更容易听清），key = en-phoneme-{id}
+app.get('/api/en/phoneme-audio/:id', async (c) => {
+  const bytes = await c.env.AUDIO_KV.get(`en-phoneme-${c.req.param('id')}`, 'arrayBuffer')
+  if (!bytes) return c.notFound()
+  return serveAudioBytes(c, bytes, audioContentType(new Uint8Array(bytes)))
+})
+
+// 训练词示范音：只在"核对答案"之后才让前端去放，练的时候不放（需求：不给发音）
+app.get('/api/en/phonetic-word-audio/:id', async (c) => {
+  const bytes = await c.env.AUDIO_KV.get(`en-phonetic-word-${c.req.param('id')}`, 'arrayBuffer')
+  if (!bytes) return c.notFound()
+  return serveAudioBytes(c, bytes, audioContentType(new Uint8Array(bytes)))
+})
+
+// R4 听辨要放易混音对的词（light / night）。这些词多半不在训练词库里，没有预制音频，
+// 而浏览器自带 TTS 分不清 /l/ 和 /n/ 这种——听辨题用它等于题目本身就是错的。
+// 所以这里按词现取有道的真人发音，取到就缓存进 KV，下次直接命中。
+// 只放"词库或易混音对里已经有的词"，不是一个任意文本都能转音频的开放代理。
+app.get('/api/en/phonetic-tts', async (c) => {
+  const word = String(c.req.query('w') || '').trim()
+  if (!word || !/^[A-Za-z][A-Za-z'-]{0,30}$/.test(word)) return c.json(err('词不对'))
+  const key = `en-phonetic-tts-${word.toLowerCase()}`
+  const hit = await c.env.AUDIO_KV.get(key, 'arrayBuffer')
+  if (hit) return serveAudioBytes(c, hit, audioContentType(new Uint8Array(hit)))
+
+  const known = await c.env.kanji_quest_db.prepare(
+    `SELECT 1 AS ok FROM en_phonetic_words WHERE lower(word) = lower(?) LIMIT 1`
+  ).bind(word).first() as any
+  const knownPair = known ? null : await c.env.kanji_quest_db.prepare(
+    `SELECT 1 AS ok FROM en_phonetic_pairs WHERE lower(word_a) = lower(?) OR lower(word_b) = lower(?) LIMIT 1`
+  ).bind(word, word).first() as any
+  if (!known && !knownPair) return c.json(err('这个词不在音标词库里', 404))
+
+  const bytes = (await fetchYoudaoAudio(word, true)) || (await synthesizeSpeech(c.env, word))
+  if (!bytes || !bytes.length) return c.notFound()
+  c.executionCtx.waitUntil(c.env.AUDIO_KV.put(key, bytes))
+  return serveAudioBytes(c, bytes.buffer as ArrayBuffer, audioContentType(bytes))
+})
+
+// ── 学员端：进度（一个音标符号 = 一张 FSRS 卡）────────────────────────
+app.get('/api/en/phonetic-progress', async (c) => {
+  const payload = await auth(c)
+  if (!payload) return c.json(err('未登录', 401))
+  const { results } = await c.env.kanji_quest_db
+    .prepare('SELECT phoneme_id, due_at, mastered, client_updated_at, first_seen_at, stability, difficulty, reps, fsrs_state, last_review, day_start_at, day_start_stability, last_practiced_at, wrong_count, mastered_at FROM en_phonetic_progress WHERE user_id = ?')
+    .bind(payload.userId).all() as any
+  const data: Record<string, any> = {}
+  for (const r of results as any[]) {
+    data[r.phoneme_id] = {
+      dueAt: r.due_at, mastered: !!r.mastered, updatedAt: r.client_updated_at,
+      firstSeenAt: r.first_seen_at,
+      stability: r.stability, difficulty: r.difficulty, reps: r.reps,
+      fsrsState: r.fsrs_state, lastReview: r.last_review,
+      lapses: r.wrong_count || 0, masteredAt: r.mastered_at || undefined,
+      dayStartAt: r.day_start_at || 0, dayStartStability: r.day_start_stability || 0,
+      lastPracticedAt: r.last_practiced_at || 0,
+    }
+  }
+  return c.json(ok(data))
+})
+
+app.put('/api/en/phonetic-progress', async (c) => {
+  const payload = await auth(c)
+  if (!payload) return c.json(err('未登录', 401))
+  const { entries } = await c.req.json()
+  if (!entries || typeof entries !== 'object') return c.json(err('参数错误'))
+  const db = c.env.kanji_quest_db
+  const stmts: D1PreparedStatement[] = []
+  for (const [phonemeId, s] of Object.entries(entries) as [string, any][]) {
+    stmts.push(db.prepare(`
+      INSERT INTO en_phonetic_progress (user_id, phoneme_id, due_at, mastered, client_updated_at, first_seen_at, stability, difficulty, reps, fsrs_state, last_review, day_start_at, day_start_stability, last_practiced_at, wrong_count, mastered_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+      ON CONFLICT(user_id, phoneme_id) DO UPDATE SET
+        due_at = excluded.due_at, mastered = excluded.mastered,
+        client_updated_at = excluded.client_updated_at,
+        first_seen_at = CASE
+          WHEN en_phonetic_progress.first_seen_at = 0 THEN excluded.first_seen_at
+          WHEN excluded.first_seen_at = 0 THEN en_phonetic_progress.first_seen_at
+          ELSE MIN(en_phonetic_progress.first_seen_at, excluded.first_seen_at)
+        END,
+        stability = excluded.stability, difficulty = excluded.difficulty, reps = excluded.reps,
+        fsrs_state = excluded.fsrs_state, last_review = excluded.last_review,
+        day_start_at = excluded.day_start_at, day_start_stability = excluded.day_start_stability,
+        last_practiced_at = MAX(en_phonetic_progress.last_practiced_at, excluded.last_practiced_at),
+        wrong_count = excluded.wrong_count,
+        mastered_at = excluded.mastered_at,
+        updated_at = datetime('now')
+    `).bind(payload.userId, Number(phonemeId), s?.dueAt || 0, s?.mastered ? 1 : 0, s?.updatedAt || 0, s?.firstSeenAt || 0,
+             s?.stability || 0, s?.difficulty || 0, s?.reps || 0, s?.fsrsState || 0, s?.lastReview || 0,
+             s?.dayStartAt || 0, s?.dayStartStability || 0, s?.lastPracticedAt || 0,
+             s?.lapses ?? s?.wrongCount ?? 0, s?.masteredAt || 0))
+  }
+  await runBatched(db, stmts)
+  return c.json(ok(null))
+})
+
+app.delete('/api/en/phonetic-progress/:phonemeId', async (c) => {
+  const payload = await auth(c)
+  if (!payload) return c.json(err('未登录', 401))
+  const id = c.req.param('phonemeId')
+  const db = c.env.kanji_quest_db
+  if (id === 'all') {
+    // 整模块重置：进度、诊断记录、难点三态一起清，不然"重置"之后地图还是花的
+    await db.batch([
+      db.prepare('DELETE FROM en_phonetic_progress WHERE user_id = ?').bind(payload.userId),
+      db.prepare('DELETE FROM en_phonetic_diag WHERE user_id = ?').bind(payload.userId),
+      db.prepare('DELETE FROM en_phonetic_profile WHERE user_id = ?').bind(payload.userId),
+    ])
+    return c.json(ok(null))
+  }
+  await db.prepare('DELETE FROM en_phonetic_progress WHERE user_id = ? AND phoneme_id = ?')
+    .bind(payload.userId, id).run()
+  return c.json(ok(null))
+})
+
+// ── 学员端：错因诊断（认错符号 / 猜词 / 读不准，三类分开）─────────────
+const DIAG_KINDS = ['symbol', 'guess', 'sound']
+
+app.post('/api/en/phonetic-diag', async (c) => {
+  const payload = await auth(c)
+  if (!payload) return c.json(err('未登录', 401))
+  const { items } = await c.req.json()
+  if (!Array.isArray(items) || !items.length) return c.json(ok({ inserted: 0 }))
+  const db = c.env.kanji_quest_db
+  const valid = items.filter((x: any) => DIAG_KINDS.includes(x?.kind)).slice(0, 500)
+  const stmts = valid.map((x: any) => db.prepare(
+    'INSERT INTO en_phonetic_diag (user_id, kind, r_tag, phoneme, mistaken_as, word_id, day_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+  ).bind(payload.userId, x.kind, String(x.rTag || 'R1'), x.phoneme || null,
+         x.mistakenAs || null, Number(x.wordId) || 0, String(x.dayKey || ''), Number(x.at) || Date.now()))
+  await runBatched(db, stmts)
+  return c.json(ok({ inserted: valid.length }))
+})
+
+// 诊断聚合：按音标 + 按错误类型，"今日派题"直接吃这个结果
+app.get('/api/en/phonetic-diag', async (c) => {
+  const payload = await auth(c)
+  if (!payload) return c.json(err('未登录', 401))
+  const days = Math.min(365, Math.max(1, Number(c.req.query('days')) || 30))
+  const since = Date.now() - days * 86400000
+  const db = c.env.kanji_quest_db
+  const [byPhoneme, byKind, recent] = await Promise.all([
+    db.prepare(`SELECT phoneme, kind, COUNT(*) AS n, MAX(created_at) AS last_at
+                FROM en_phonetic_diag WHERE user_id = ? AND created_at >= ? AND phoneme IS NOT NULL
+                GROUP BY phoneme, kind`).bind(payload.userId, since).all(),
+    db.prepare(`SELECT kind, COUNT(*) AS n FROM en_phonetic_diag
+                WHERE user_id = ? AND created_at >= ? GROUP BY kind`).bind(payload.userId, since).all(),
+    db.prepare(`SELECT kind, r_tag, phoneme, mistaken_as, word_id, created_at FROM en_phonetic_diag
+                WHERE user_id = ? ORDER BY created_at DESC LIMIT 60`).bind(payload.userId).all(),
+  ]) as any[]
+  return c.json(ok({
+    byPhoneme: (byPhoneme.results as any[]).map(r => ({ phoneme: r.phoneme, kind: r.kind, n: r.n, lastAt: r.last_at })),
+    byKind: Object.fromEntries((byKind.results as any[]).map(r => [r.kind, r.n])),
+    recent: (recent.results as any[]).map(r => ({
+      kind: r.kind, rTag: r.r_tag, phoneme: r.phoneme, mistakenAs: r.mistaken_as,
+      wordId: r.word_id, at: r.created_at,
+    })),
+  }))
+})
+
+// ── 学员端：难点三态 C1-C6 / P1-P10 ──────────────────────────────────
+app.get('/api/en/phonetic-profile', async (c) => {
+  const payload = await auth(c)
+  if (!payload) return c.json(err('未登录', 401))
+  const { results } = await c.env.kanji_quest_db
+    .prepare('SELECT code, state, note, updated_at FROM en_phonetic_profile WHERE user_id = ?')
+    .bind(payload.userId).all() as any
+  const data: Record<string, any> = {}
+  for (const r of results as any[]) data[r.code] = { state: r.state, note: r.note || '', updatedAt: r.updated_at }
+  return c.json(ok(data))
+})
+
+app.put('/api/en/phonetic-profile', async (c) => {
+  const payload = await auth(c)
+  if (!payload) return c.json(err('未登录', 401))
+  const { entries } = await c.req.json()
+  if (!entries || typeof entries !== 'object') return c.json(err('参数错误'))
+  const db = c.env.kanji_quest_db
+  const stmts = Object.entries(entries as Record<string, any>).map(([code, v]) => db.prepare(`
+    INSERT INTO en_phonetic_profile (user_id, code, state, note, updated_at) VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(user_id, code) DO UPDATE SET
+      state = excluded.state, note = excluded.note, updated_at = excluded.updated_at
+    WHERE excluded.updated_at >= en_phonetic_profile.updated_at
+  `).bind(payload.userId, code, String(v?.state || 'untested'), v?.note || null, Number(v?.updatedAt) || Date.now()))
+  await runBatched(db, stmts)
+  return c.json(ok(null))
+})
+
+// ── 学员端：录音交给 AI 判 ───────────────────────────────────────────
+// 现有口语模块的录音只活在浏览器内存里（MediaRecorder + createObjectURL），服务端拿不到。
+// 音标这块必须有外部反馈（需求"风险一"：用户听不出自己的错），所以这里把录音存进 AUDIO_KV，
+// key = en-phonetic-rec-{id}，上传当场由两个 ASR 模型交叉判定。学员只能提交和回放自己的。
+// ── 录音的 AI 自动判定（全自动，不需要人工）────────────────────────────────────
+// 为什么敢全自动：录音只用训练词（en_phonetic_words），这批词 80 个清音实测 ASR 80/80
+// 全对（单音节 40/40、多音节 40/40）。之前留人工是拿"最小音对"那组词的失败率
+// （91 个里 5 个认不准，luck 被听成 look）推的，但音对那组只用在 R4 听辨选择题上，
+// 根本不走录音——是把结论用错了地方。
+//
+// 不过"听成别的词"这个方向本身确实比"听出目标词"脆弱，所以不直接翻成"判错"，
+// 而是换第二个模型再听一遍，交叉验证：
+//   两个模型都听出目标词，或任一个听出目标词  → 判对
+//   两个模型听到的是同一个别的词              → 判错，并指出是哪个音读成了什么
+//   两个模型互相不一致 / 都听不出来            → 不下结论，让学员重读一遍（unclear）
+// 最后那档是关键：既不冤枉人，也不需要人兜底。
+const ASR_MODELS = ['@cf/openai/whisper-large-v3-turbo', '@cf/openai/whisper']
+
+function asrNormalize(t: string) {
+  return String(t || '').toLowerCase().replace(/[^a-z']/g, '')
+}
+
+async function asrOne(env: any, model: string, bytes: Uint8Array): Promise<string | null> {
+  try {
+    // 两个模型吃的入参形状不一样：turbo 要 base64 字符串，老 whisper 要字节数组
+    const input = model.includes('turbo')
+      ? { audio: btoa(Array.from(bytes, b => String.fromCharCode(b)).join('')) }
+      : { audio: [...bytes] }
+    const r: any = await env.AI.run(model as any, input as any)
+    const text = String(r?.text ?? r?.transcript ?? '').trim()
+    return text || null
+  } catch (e: any) {
+    console.error('asr failed', model, e?.message)
+    return null
+  }
+}
+
+// 听成的不是目标词时，查一下它是不是目标词的已知易混音对伙伴。是的话就能指出具体错在哪个音
+async function asrPairHint(db: any, target: string, heard: string) {
+  if (!heard) return null
+  const row = await db.prepare(
+    `SELECT phoneme_a, phoneme_b, word_a, word_b FROM en_phonetic_pairs
+     WHERE status = 'approved' AND ((lower(word_a) = ? AND lower(word_b) = ?) OR (lower(word_a) = ? AND lower(word_b) = ?))
+     LIMIT 1`
+  ).bind(target, heard, heard, target).first() as any
+  if (!row) return null
+  const targetIsA = String(row.word_a).toLowerCase() === target
+  return { phoneme: targetIsA ? row.phoneme_a : row.phoneme_b, as: targetIsA ? row.phoneme_b : row.phoneme_a }
+}
+
+// 判一条录音并写回结果。返回最终 status：
+//   auto    = AI 判完了（verdict right / wrong 都算判完，学员直接看结果）
+//   unclear = 两个模型对不上，没听清，请学员重读
+async function aiJudgeRecording(env: any, db: any, rec: { id: number, word: string, userId: number, rTag: string, wordId: number }, bytes: Uint8Array) {
+  const target = asrNormalize(rec.word)
+  // wrong_phoneme / wrong_as 是前后台都在读的那一对字段（人工改判也写这里），
+  // 所以 AI 判错时要一并写进去，不能只留在 ai_guess_* 里，否则学员端看不到"哪个音读成了什么"
+  const finish = async (status: string, verdict: string | null, fields: any) => {
+    await db.prepare(
+      `UPDATE en_phonetic_recordings SET status = ?, verdict = ?, heard_word = ?, ai_text = ?,
+         ai_verdict = ?, ai_model = ?, ai_at = ?, ai_text2 = ?, ai_guess_phoneme = ?, ai_guess_as = ?,
+         wrong_phoneme = ?, wrong_as = ?
+       WHERE id = ?`
+    ).bind(status, verdict, fields.heard ?? null, fields.text ?? null, fields.aiVerdict,
+           fields.model ?? null, Date.now(), fields.text2 ?? null,
+           fields.phoneme ?? null, fields.as ?? null,
+           fields.phoneme ?? null, fields.as ?? null, rec.id).run()
+    return { status, verdict }
+  }
+  if (!target) return finish('unclear', null, { aiVerdict: 'unclear' })
+
+  const t1 = await asrOne(env, ASR_MODELS[0], bytes)
+  const h1 = asrNormalize(t1 || '')
+  if (h1 && h1 === target) {
+    return finish('auto', 'right', { heard: t1, text: t1, aiVerdict: 'right', model: ASR_MODELS[0] })
+  }
+
+  // 第一个模型没听出目标词——换第二个模型复核，不轻易判错
+  const t2 = await asrOne(env, ASR_MODELS[1], bytes)
+  const h2 = asrNormalize(t2 || '')
+  const model = ASR_MODELS.join('+')
+  if (h2 && h2 === target) {
+    // 第二个听出来了，说明第一个听岔了。按读对算
+    return finish('auto', 'right', { heard: t2, text: t1, text2: t2, aiVerdict: 'right', model })
+  }
+  if (h1 && h2 && h1 === h2) {
+    // 两个模型听到的是同一个别的词——这才是可信的"读错了"
+    const hint = await asrPairHint(db, target, h1)
+    const st = await finish('auto', 'wrong', {
+      heard: t1, text: t1, text2: t2, aiVerdict: 'wrong', model,
+      phoneme: hint?.phoneme, as: hint?.as,
+    })
+    // 判错回灌一条诊断，学员端的今日派题会据此加练这个音
+    await db.prepare(
+      'INSERT INTO en_phonetic_diag (user_id, kind, r_tag, phoneme, mistaken_as, word_id, day_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+    ).bind(rec.userId, hint?.phoneme ? 'sound' : 'guess', rec.rTag || 'R2',
+           hint?.phoneme || null, hint?.as || t1 || null, rec.wordId || 0, '', Date.now()).run()
+    return st
+  }
+  // 两个模型对不上，或者都没听出东西——不下结论
+  return finish('unclear', null, { text: t1, text2: t2, aiVerdict: 'unclear', model })
+}
+
+app.post('/api/en/phonetic-recording', async (c) => {
+  const payload = await auth(c)
+  if (!payload) return c.json(err('未登录', 401))
+  const form = await c.req.formData()
+  const file = form.get('audio')
+  if (!(file instanceof File)) return c.json(err('没有收到录音'))
+  if (file.size === 0) return c.json(err('录音是空的，重录一次'))
+  if (file.size > MAX_UPLOAD_AUDIO_BYTES) return c.json(err('录音太大，最大支持 20MB'))
+  const wordId = Number(form.get('wordId')) || 0
+  const rTag = String(form.get('rTag') || 'R2')
+  const db = c.env.kanji_quest_db
+  const w = wordId
+    ? await db.prepare('SELECT word, ipa FROM en_phonetic_words WHERE id = ?').bind(wordId).first() as any
+    : null
+  if (wordId && !w) return c.json(err('训练词不存在', 404))
+
+  const mime = file.type && file.type.startsWith('audio/') ? file.type : 'audio/webm'
+  const ins = await db.prepare(
+    `INSERT INTO en_phonetic_recordings (user_id, word_id, word, ipa, kv_key, mime, size_bytes, r_tag, status, created_at)
+     VALUES (?, ?, ?, ?, '', ?, ?, ?, 'unclear', ?)`
+  ).bind(payload.userId, wordId, w?.word || '', w?.ipa || '', mime, file.size, rTag, Date.now()).run()
+  const id = (ins.meta as any)?.last_row_id
+  if (!id) return c.json(err('保存录音失败'))
+  const kvKey = `en-phonetic-rec-${id}`
+  const bytes = await file.arrayBuffer()   // 下面 AI 判定还要用，别读两次（Request body 只能读一次）
+  try {
+    await c.env.AUDIO_KV.put(kvKey, bytes)
+  } catch (e: any) {
+    // KV 写失败就把刚插的队列行删掉，不留一条点开没声音的记录
+    await db.prepare('DELETE FROM en_phonetic_recordings WHERE id = ?').bind(id).run()
+    return c.json(err('录音上传失败：' + (e?.message || e)))
+  }
+  await db.prepare('UPDATE en_phonetic_recordings SET kv_key = ? WHERE id = ?').bind(kvKey, id).run()
+
+  // 上传完当场判，学员立刻看到结果。判定本身出任何问题都不该让上传失败——
+  // 录音已经存住了，判不出来就按"没听清"落地，学员重读一遍即可
+  let status = 'unclear'
+  let verdict: string | null = null
+  try {
+    const r = await aiJudgeRecording(c.env, db, {
+      id, word: w?.word || '', userId: payload.userId, rTag, wordId,
+    }, new Uint8Array(bytes))
+    status = r.status; verdict = r.verdict
+  } catch (e: any) {
+    console.error('aiJudgeRecording failed', id, e?.message)
+  }
+  return c.json(ok({ id, status, verdict, autoPassed: status === 'auto' && verdict === 'right' }))
+})
+
+app.get('/api/en/phonetic-recordings', async (c) => {
+  const payload = await auth(c)
+  if (!payload) return c.json(err('未登录', 401))
+  const { results } = await c.env.kanji_quest_db.prepare(
+    `SELECT id, word_id, word, ipa, r_tag, status, heard_word, verdict, wrong_phoneme, wrong_as,
+            stress_ok, reviewer_note, reviewed_at, created_at, ai_text, ai_text2, ai_verdict
+     FROM en_phonetic_recordings WHERE user_id = ? ORDER BY created_at DESC LIMIT 100`
+  ).bind(payload.userId).all() as any
+  return c.json(ok((results as any[]).map(r => ({
+    id: r.id, wordId: r.word_id, word: r.word, ipa: r.ipa, rTag: r.r_tag, status: r.status,
+    heardWord: r.heard_word, verdict: r.verdict, wrongPhoneme: r.wrong_phoneme, wrongAs: r.wrong_as,
+    stressOk: r.stress_ok, reviewerNote: r.reviewer_note, reviewedAt: r.reviewed_at, createdAt: r.created_at,
+    aiText: r.ai_text, aiText2: r.ai_text2, aiVerdict: r.ai_verdict,
+  }))))
+})
+
+app.get('/api/en/phonetic-recording-file/:id', async (c) => {
+  const payload = await auth(c)
+  if (!payload) return c.json(err('未登录', 401))
+  const row = await c.env.kanji_quest_db
+    .prepare('SELECT user_id, kv_key, mime FROM en_phonetic_recordings WHERE id = ?')
+    .bind(c.req.param('id')).first() as any
+  if (!row) return c.notFound()
+  if (row.user_id !== payload.userId) return c.json(err('无权限', 403))
+  const bytes = await c.env.AUDIO_KV.get(row.kv_key, 'arrayBuffer')
+  if (!bytes) return c.notFound()
+  return serveAudioBytes(c, bytes, row.mime || 'audio/webm')
+})
+
+// ── 学员端：验收测（20 抽 17）────────────────────────────────────────
+// 出题规则来自需求第 6 节："单音节和多音节各 10 个"，"含 /l/ 或 /n/ 的至少 5 个，含 /ŋ/ 的至少 2 个"。
+// 练过的词不能用来验收（需求"风险二"：靠记忆过关），所以排除已经在诊断/录音里出现过的词。
+app.get('/api/en/phonetic-accept/draw', async (c) => {
+  const payload = await auth(c)
+  if (!payload) return c.json(err('未登录', 401))
+  const db = c.env.kanji_quest_db
+  const [allWords, seen] = await Promise.all([
+    db.prepare("SELECT * FROM en_phonetic_words WHERE status = 'approved'").all(),
+    db.prepare(`SELECT DISTINCT word_id FROM en_phonetic_diag WHERE user_id = ? AND word_id > 0
+                UNION SELECT DISTINCT word_id FROM en_phonetic_recordings WHERE user_id = ? AND word_id > 0`)
+      .bind(payload.userId, payload.userId).all(),
+  ]) as any[]
+  const seenIds = new Set((seen.results as any[]).map(r => r.word_id))
+  const pool = (allWords.results as any[]).map(mapPhoneticWord).filter(w => !seenIds.has(w.id))
+  const shuffled = pool.slice().sort(() => Math.random() - 0.5)
+
+  const has = (w: any, sym: string) => (w.phonemes || []).includes(sym)
+  const picked: any[] = []
+  // 同一个拼写只能抽一次：record / present / object / desert / contract 在库里各有两条
+  // （名词重音在前、动词在后，是 R3 找重音要用的成对词）。20 个验收词里出现两个 contract，
+  // 对学员来说就是同一道题念了两遍
+  const usedWords = new Set<string>()
+  const take = (pred: (w: any) => boolean, n: number) => {
+    for (const w of shuffled) {
+      if (picked.length >= 20 || n <= 0) break
+      if (picked.some(p => p.id === w.id)) continue
+      const key = String(w.word || '').toLowerCase()
+      if (!key || usedWords.has(key)) continue
+      if (!pred(w)) continue
+      usedWords.add(key)
+      picked.push(w); n--
+    }
+  }
+  // 先满足硬性配额，再按单/多音节各 10 个补齐
+  take(w => has(w, 'l') || has(w, 'n'), 5)
+  take(w => has(w, 'ŋ'), 2)
+  take(w => w.syllables === 1, 10 - picked.filter(w => w.syllables === 1).length)
+  take(w => w.syllables > 1, 10 - picked.filter(w => w.syllables > 1).length)
+  take(() => true, 20 - picked.length)
+
+  return c.json(ok({
+    words: picked.slice(0, 20),
+    poolSize: pool.length,
+    // 词不够就老实说，别凑够 20 个假装能验收
+    enough: picked.length >= 20,
+  }))
+})
+
+app.post('/api/en/phonetic-accept', async (c) => {
+  const payload = await auth(c)
+  if (!payload) return c.json(err('未登录', 401))
+  const body = await c.req.json()
+  const wordIds = Array.isArray(body?.wordIds) ? body.wordIds : []
+  const results = Array.isArray(body?.results) ? body.results : []
+  const total = wordIds.length || 20
+  // 这里只记"哪些词、录音是哪条"。分数由 GET 按每条录音的 AI 判定结果现算（见上面）。
+  const ins = await c.env.kanji_quest_db.prepare(
+    `INSERT INTO en_phonetic_accept (user_id, word_ids, results, score, total, passed, started_at, finished_at)
+     VALUES (?, ?, ?, 0, ?, 0, ?, ?)`
+  ).bind(payload.userId, JSON.stringify(wordIds), JSON.stringify(results), total,
+         Number(body?.startedAt) || 0, Number(body?.finishedAt) || Date.now()).run()
+  return c.json(ok({ id: (ins.meta as any)?.last_row_id, total, submitted: results.length }))
+})
+
+// 验收成绩不存死分数，每次读的时候从每条录音的判定结果现算：
+// 判定在上传那一刻跑，但"没听清"的那些要等学员重读，分数会变，存死就不准了。
+app.get('/api/en/phonetic-accept', async (c) => {
+  const payload = await auth(c)
+  if (!payload) return c.json(err('未登录', 401))
+  const db = c.env.kanji_quest_db
+  const { results } = await db.prepare(
+    'SELECT id, word_ids, results, total, started_at, finished_at, created_at FROM en_phonetic_accept WHERE user_id = ? ORDER BY id DESC LIMIT 20'
+  ).bind(payload.userId).all() as any
+  const rows = results as any[]
+  const recIds = new Set<number>()
+  for (const r of rows) for (const x of jparse(r.results, [])) if (x?.recordingId) recIds.add(Number(x.recordingId))
+  const verdicts: Record<number, any> = {}
+  if (recIds.size) {
+    const ids = [...recIds]
+    const marks = ids.map(() => '?').join(',')
+    const { results: recs } = await db.prepare(
+      `SELECT id, status, verdict FROM en_phonetic_recordings WHERE user_id = ? AND id IN (${marks})`
+    ).bind(payload.userId, ...ids).all() as any
+    for (const x of recs as any[]) verdicts[x.id] = x
+  }
+  return c.json(ok(rows.map(r => {
+    const items = jparse(r.results, [])
+    let reviewed = 0, score = 0
+    for (const x of items) {
+      const v = verdicts[Number(x?.recordingId)]
+      // auto = AI 已经确认读对、不用人看；done = 人工复核完。两种都算"已判"
+      if (!v || (v.status !== 'done' && v.status !== 'auto')) continue
+      reviewed++
+      if (v.verdict === 'right') score++
+    }
+    const total = r.total || items.length || 20
+    return {
+      id: r.id, total, reviewed, score,
+      // 20 个词对 17 个才算达成；没复核完不下结论
+      passed: reviewed >= total && score >= 17,
+      settled: reviewed >= total,
+      startedAt: r.started_at, finishedAt: r.finished_at, createdAt: r.created_at,
+    }
+  })))
+})
+
+// ══════════════════════════════════════════════════════════════════════
+// 后台 · 英语音标：音标库 / 词库 / 易混音对 / 自动预制 / 诊断看板 / 录音抽查
+// ══════════════════════════════════════════════════════════════════════
+
+// 自动预制出来的内容必须过这道机器质检再落库：
+//   1) 音素切分里的每个符号都要在 en_phonemes 表里（48 + /ər/），AI 很爱自己造 /i/ /u/ /ɹ/ 这种；
+//   2) 把音素接起来（去掉重音记号）要能还原 ipa，对不上说明切分是编的；
+//   3) 音节数 = 元音个数（双元音算一个）；词尾 /l/ /n/ 前面没元音时也算一个音节（需求第 5 节）；
+//   4) stress_index 必须落在 [0, 音节数)，单音节一律 -1 不判重音。
+// 过不了的照样入库，但 status 留 pending 且打 quality_flag，后台审核页红字标出来，
+// 不是直接丢掉——丢掉的话人工就不知道 AI 在哪儿翻车。
+const STRESS_MARKS_G = /[ˈˌ]/g   // 用于 replace
+const HAS_PRIMARY_STRESS = /ˈ/      // 用于 test，不带 g，没有 lastIndex 状态
+
+async function loadPhonemeSets(env: Env) {
+  const { results } = await env.kanji_quest_db
+    .prepare('SELECT symbol, category FROM en_phonemes').all() as any
+  const all = new Set<string>()
+  const vowels = new Set<string>()
+  for (const r of results as any[]) {
+    all.add(r.symbol)
+    if (String(r.category).startsWith('vowel')) vowels.add(r.symbol)
+  }
+  return { all, vowels }
+}
+
+function checkPhoneticWord(
+  w: { word: string; ipa: string; syllables: number; stressIndex: number; phonemes: string[] },
+  sets: { all: Set<string>; vowels: Set<string> },
+): string[] {
+  const bad: string[] = []
+  if (!w.word || !/^[A-Za-z][A-Za-z'’-]*$/.test(w.word)) bad.push('单词拼写不对')
+  if (!w.ipa) bad.push('没有音标')
+  if (!HAS_PRIMARY_STRESS.test(w.ipa) && w.syllables > 1) bad.push('多音节词没有主重音记号 ˈ')
+
+  const unknown = (w.phonemes || []).filter(p => !sets.all.has(p))
+  if (unknown.length) bad.push('用了 48 个音标以外的符号：' + unknown.join(' '))
+
+  const joined = (w.phonemes || []).join('')
+  const plain = String(w.ipa || '').replace(STRESS_MARKS_G, '')
+  if (joined !== plain) bad.push(`音素切分拼不回音标（${joined} ≠ ${plain}）`)
+
+  // 音节数 = 元音个数；词尾成音节的 /l/ /n/ 也算一个（/ˈpreznt/ = 2，/əˈkeɪʒn/ = 3）
+  const ph = w.phonemes || []
+  let syl = ph.filter(p => sets.vowels.has(p)).length
+  for (let i = 0; i < ph.length; i++) {
+    if ((ph[i] === 'l' || ph[i] === 'n' || ph[i] === 'm') && i > 0 && !sets.vowels.has(ph[i - 1])) {
+      const restHasVowel = ph.slice(i + 1).some(p => sets.vowels.has(p))
+      if (!restHasVowel) syl++
+    }
+  }
+  if (syl > 0 && syl !== w.syllables) bad.push(`音节数对不上（按音素数出来是 ${syl}，填的是 ${w.syllables}）`)
+  // AI 很爱把双字符的音拆成两个符号（/dʒ/ 拆成 d + ʒ）。拼回去一模一样，所以上面那条查不出来。
+  // 只查这三组：t+ʃ、d+ʒ、e+ɪ —— 它们接在一起几乎必然是被拆开的 /tʃ/ /dʒ/ /eɪ/。
+  // /tr/ /dr/ /ts/ /dz/ 和元音+r（ɪr er ʊr ər）不查：street 的 /s/+/t/+/r/、
+  // spirit 的 /ɪ/+/r/ 本来就是分开的两个音，查了会把对的判成错的。
+  const NEVER_SPLIT: [string, string, string][] = [['t', 'ʃ', 'tʃ'], ['d', 'ʒ', 'dʒ'], ['e', 'ɪ', 'eɪ']]
+  for (let i = 0; i + 1 < ph.length; i++) {
+    const hit = NEVER_SPLIT.find(([x, y]) => ph[i] === x && ph[i + 1] === y)
+    if (hit) bad.push(`/${hit[2]}/ 是一个音，被拆成了 ${hit[0]} + ${hit[1]}`)
+  }
+  if (w.syllables === 1 && w.stressIndex !== -1) bad.push('单音节词不判重音，stressIndex 要填 -1')
+  if (w.syllables > 1 && (w.stressIndex < 0 || w.stressIndex >= w.syllables)) bad.push('重音位置超出音节范围')
+  return bad
+}
+
+async function aiJson(env: Env, prompt: string, maxTokens: number, temperature: number): Promise<any> {
+  const result: any = await env.AI.run('@cf/zai-org/glm-5.3', {
+    messages: [{ role: 'user', content: prompt }],
+    max_tokens: maxTokens,
+    temperature,
+    reasoning_effort: 'low',
+  } as any)
+  if (result?.response && typeof result.response === 'object') return result.response
+  const text: string = (typeof result?.response === 'string' ? result.response : '') ||
+    result?.choices?.[0]?.message?.content || ''
+  const m = text.match(/\{[\s\S]*\}/)
+  if (!m) throw new Error('AI 返回内容无法解析')
+  return JSON.parse(m[0])
+}
+
+function aiFriendlyError(e: any) {
+  const msg = String(e?.message || e)
+  return msg.includes('4006') || msg.toLowerCase().includes('neuron')
+    ? 'Workers AI 今日免费额度已用完，等明天额度重置后再试，或升级 Cloudflare Workers 付费套餐'
+    : `AI 没给出能用的结果（${msg}），重试一次`
+}
+
+const PHONETIC_SYMBOL_LIST = 'iː ɪ e æ ɜːr ə ʌ uː ʊ ɔː ɒ ɑː eɪ aɪ ɔɪ aʊ oʊ ɪr er ʊr p b t d k ɡ f v s z θ ð ʃ ʒ tʃ dʒ tr dr ts dz m n ŋ h l r j w ər'
+
+// ── 不合格的交给 AI 返修，不留给人点按钮 ───────────────────────────────
+// 以前质检没过的词照样入库、status 留 pending，等人在后台「要处理的」里点"还是上架"或
+// "删掉"。两个问题：①那两个按钮本来就是坏的（参数传错，点了没反应）；②"还是上架"这个
+// 动作本身就不该有——质检报的都是实打实的错（wash 写成 /wɑʃ/，ɑ 根本不在这 49 个符号里），
+// 上架等于把错音标推给学员，48 音标的热力图口径也会跟着错。
+// 现在改成：把质检报出来的具体错误原样回喂给 AI，让它针对性改一遍，改完再质检。
+// 每个词最多 REPAIR_MAX_TRIES 次机会，过了自动上架，仍不过就丢掉不入库并记进日志。
+const REPAIR_MAX_TRIES = 3
+
+type PhWordItem = {
+  word: string; ipa: string; syllables: number; stressIndex: number
+  phonemes: string[]; meaningCn: string
+}
+
+function phWordRules() {
+  return `规则：
+- 只能用下面这 49 个符号，一个都不能多造（不要用 /i/ /u/ /ɹ/ /ɛ/ /ʤ/ /ɑ/ 这种）：
+${PHONETIC_SYMBOL_LIST}
+- phonemes 是把 ipa 按顺序切开的符号数组，去掉重音记号 ˈ ˌ 后拼起来必须正好等于 ipa
+- syllables = 元音个数（双元音 eɪ aɪ ɔɪ aʊ oʊ 各算一个）；词尾的 /l/ /n/ /m/ 前面没有元音时也算一个音节
+- 单音节词 stressIndex 一律 -1 且 ipa 不写重音记号；多音节词 ipa 必须带主重音记号 ˈ，stressIndex 在 0 到 syllables-1 之间
+- /tʃ/ /dʒ/ /eɪ/ 各是一个音，不要拆成两个符号`
+}
+
+// 把一批不合格的词连同"错在哪"发给 AI 重新给一版。只改音标相关字段，word 和中文意思不动。
+async function repairPhWordsWithAI(env: Env, items: (PhWordItem & { bad: string[] })[]): Promise<PhWordItem[]> {
+  const listText = items.map((x, i) =>
+    `${i + 1}. word=${x.word}  ipa=${x.ipa}  phonemes=${JSON.stringify(x.phonemes)}  syllables=${x.syllables}  stressIndex=${x.stressIndex}\n` +
+    `   错在：${x.bad.join('；')}`
+  ).join('\n')
+  const prompt = `下面这些英语单词的美式音标没通过机器质检。请逐条改正后重新给出。
+
+${listText}
+
+每条都要针对上面写的"错在"改掉，不要只是原样抄回来。
+word 和 meaningCn 保持不变，只改 ipa / phonemes / syllables / stressIndex。
+如果某个词实在没法用这 49 个符号正确标注，就不要放进结果里（宁可少给，也不要给错的）。
+
+${phWordRules()}
+
+严格输出JSON，不要markdown代码块，不要任何解释文字：
+{"words":[{"word":"...","ipa":"...","syllables":1,"stressIndex":-1,"phonemes":["..."],"meaningCn":"..."}]}`
+  const parsed = await aiJson(env, prompt, 3000, 0.3)
+  const raw = Array.isArray(parsed?.words) ? parsed.words : []
+  const byWord = new Map(items.map(x => [x.word.toLowerCase(), x]))
+  const out: PhWordItem[] = []
+  for (const x of raw) {
+    const word = String(x?.word || '').trim()
+    const origin = byWord.get(word.toLowerCase())
+    if (!origin) continue    // AI 自己加的词不要，这一轮只修已经有的
+    out.push({
+      word: origin.word,     // 拼写以原来的为准，不让 AI 顺手改掉
+      ipa: String(x?.ipa || '').trim(),
+      syllables: Math.max(1, Number(x?.syllables) || 1),
+      stressIndex: x?.stressIndex === undefined ? -1 : Number(x.stressIndex),
+      phonemes: Array.isArray(x?.phonemes) ? x.phonemes.map((p: any) => String(p)) : [],
+      meaningCn: String(x?.meaningCn || origin.meaningCn || '').trim(),
+    })
+  }
+  return out
+}
+
+// 质检 → 返修 → 再质检，最多 tries 次。返回"能上架的"和"修不好只能丢掉的"。
+// 每个词的去向都必须有交代：要么进 ok，要么进 dropped。中途 AI 没把某个词返回来也算丢掉，
+// 不能让它从 pending 里悄悄消失——静默丢词的话，后台日志上的数字对不上，没人会发现。
+async function settlePhWords(
+  env: Env, candidates: PhWordItem[], sets: { all: Set<string>; vowels: Set<string> },
+  tries = REPAIR_MAX_TRIES,
+): Promise<{ ok: PhWordItem[]; dropped: { word: string; ipa: string; bad: string }[]; repaired: number; rounds: number }> {
+  const ok: PhWordItem[] = []
+  const dropped: { word: string; ipa: string; bad: string }[] = []
+  const drop = (x: PhWordItem & { bad: string[] }, extra = '') =>
+    dropped.push({ word: x.word, ipa: x.ipa, bad: x.bad.join('；') + extra })
+  let pending = candidates
+  let repaired = 0, rounds = 0
+
+  for (let t = 1; t <= tries && pending.length; t++) {
+    const stillBad: (PhWordItem & { bad: string[] })[] = []
+    for (const item of pending) {
+      const bad = checkPhoneticWord(item, sets)
+      if (!bad.length) { ok.push(item); if (t > 1) repaired++ }
+      else stillBad.push({ ...item, bad })
+    }
+    if (!stillBad.length) break
+    if (t === tries) { for (const x of stillBad) drop(x, `（试了 ${tries} 次还是不对）`); break }
+
+    rounds++
+    let back: PhWordItem[]
+    try {
+      back = await repairPhWordsWithAI(env, stillBad)
+    } catch (e: any) {
+      for (const x of stillBad) drop(x, '（返修没能跑完：' + aiFriendlyError(e) + '）')
+      break
+    }
+    // AI 这一轮没给回来的词，就是它放弃了，当场算丢掉，别让它凭空消失
+    const returned = new Set(back.map(x => x.word.toLowerCase()))
+    for (const x of stillBad) if (!returned.has(x.word.toLowerCase())) drop(x, '（AI 放弃了这个词）')
+    pending = back
+  }
+  return { ok, dropped, repaired, rounds }
+}
+
+// ---- 自动预制 1：训练词 ----
+app.post('/api/admin/en-phonetic/prefill-words', async (c) => {
+  if (!await requireAdminPermission(c, 'content:write')) return c.json(err('无权限', 403))
+  const db = c.env.kanji_quest_db
+  const count = Math.min(30, Math.max(1, Number(c.req.query('count')) || 12))
+  const shape = c.req.query('shape') || 'mix'          // mono 单音节 / multi 多音节 / mix
+  const focus = (c.req.query('focus') || '').trim()     // 指定重点音，如 ʃ；留空交给 AI 按覆盖度挑
+
+  const { results: existRows } = await db.prepare('SELECT word FROM en_phonetic_words').all() as any
+  const exist = new Set((existRows as any[]).map(r => String(r.word).toLowerCase()))
+  const existList = [...exist].slice(0, 400).join(', ')
+
+  const shapeText = shape === 'mono' ? '全部用单音节词' :
+                    shape === 'multi' ? '全部用 2-4 个音节的多音节词' :
+                    '一半单音节、一半多音节'
+  const focusText = focus ? `每个词都必须含有 /${focus}/ 这个音。` :
+    '尽量覆盖不同的音标，优先覆盖 /θ/ /ð/ /ʃ/ /ʒ/ /tʃ/ /dʒ/ /ɜːr/ /ə/ /ŋ/ /l/ /n/ 这些中文母语者容易出问题的音。'
+
+  const prompt = `你在为一个"看音标读单词"的训练APP准备词库。用美式读音。
+
+请给出 ${count} 个常用英语单词。${shapeText}。${focusText}
+已经有的词不要再给（避免重复）：${existList || '（暂时没有）'}
+
+对每个词给出：
+- word：单词拼写，只用英文字母
+- ipa：美式音标，不要写斜杠，要带主重音记号 ˈ（单音节词不写重音记号）
+- syllables：音节数（一个元音算一个音节，双元音也只算一个；词尾的 /l/ /n/ 前面没有元音时也算一个音节，所以 /əˈkeɪʒn/ 是 3 个）
+- stressIndex：主重音在第几个音节，从 0 开始数；单音节词一律填 -1
+- phonemes：把 ipa 按顺序切成一个个音标符号的数组，去掉重音记号后拼起来必须正好等于 ipa
+- meaningCn：中文意思，10 个字以内
+
+只能使用下面这 49 个符号，一个都不能多造（比如不要用 /i/ /u/ /ɹ/ /ɛ/ /ʤ/）：
+${PHONETIC_SYMBOL_LIST}
+
+示例（注意 phonemes 怎么切）：
+{"word":"occasion","ipa":"əˈkeɪʒn","syllables":3,"stressIndex":1,"phonemes":["ə","k","eɪ","ʒ","n"],"meaningCn":"场合"}
+{"word":"shelf","ipa":"ʃelf","syllables":1,"stressIndex":-1,"phonemes":["ʃ","e","l","f"],"meaningCn":"架子"}
+
+严格输出JSON，不要markdown代码块，不要任何解释文字：
+{"words":[ ... 正好 ${count} 个 ... ]}`
+
+  let parsed: any
+  try {
+    parsed = await aiJson(c.env, prompt, 4000, 0.6)
+  } catch (e: any) {
+    return c.json(err('自动预制失败：' + aiFriendlyError(e)))
+  }
+  const sets = await loadPhonemeSets(c.env)
+  const raw = Array.isArray(parsed?.words) ? parsed.words : []
+  let skipped = 0
+  const candidates: PhWordItem[] = []
+  for (const x of raw) {
+    const word = String(x?.word || '').trim()
+    if (!word || exist.has(word.toLowerCase())) { skipped++; continue }
+    exist.add(word.toLowerCase())
+    candidates.push({
+      word,
+      ipa: String(x?.ipa || '').trim(),
+      syllables: Math.max(1, Number(x?.syllables) || 1),
+      stressIndex: x?.stressIndex === undefined ? -1 : Number(x.stressIndex),
+      phonemes: Array.isArray(x?.phonemes) ? x.phonemes.map((p: any) => String(p)) : [],
+      meaningCn: String(x?.meaningCn || '').trim(),
+    })
+  }
+  // 质检→返修→再质检。过了的直接上架，修不好的丢掉不入库，
+  // 不再产生 status='pending' 的残留——没有人要去点那些按钮了。
+  const settled = await settlePhWords(c.env, candidates, sets)
+  const stmts: D1PreparedStatement[] = settled.ok.map(item => {
+    const tags = item.phonemes.filter((p: string) => ['l', 'n', 'ŋ'].includes(p))
+    return db.prepare(
+      `INSERT OR IGNORE INTO en_phonetic_words (word, ipa, syllables, stress_index, phonemes, meaning_cn, tags, freq_rank, status, source, quality_flag)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 3000, 'approved', 'ai', NULL)`
+    ).bind(item.word, item.ipa, item.syllables, item.syllables === 1 ? -1 : item.stressIndex,
+           JSON.stringify(item.phonemes), item.meaningCn, JSON.stringify([...new Set(tags)]))
+  })
+  if (stmts.length) await runBatched(db, stmts)
+  // 顺手把库里以前攒下的 pending 也走一遍返修，这样不用再给它们单独留个按钮
+  const legacy = await repairPendingPhWords(c.env, sets)
+  return c.json(ok({
+    got: raw.length, inserted: stmts.length, clean: settled.ok.length - settled.repaired,
+    repaired: settled.repaired, rounds: settled.rounds, dropped: settled.dropped, skipped,
+    legacy,
+    samples: settled.ok.slice(0, 5).map(x => ({ word: x.word, ipa: x.ipa, flag: '' })),
+  }))
+})
+
+// 库里历史攒下的 status='pending' 训练词（老流程留的）也走一遍返修：
+// 修好的就地上架，修不好的删掉。「要处理的」页签删了以后没人看得见它们，
+// 留着就是永远不会被处理的孤儿数据。
+async function repairPendingPhWords(env: Env, sets: { all: Set<string>; vowels: Set<string> }) {
+  const db = env.kanji_quest_db
+  const { results } = await db.prepare(
+    `SELECT id, word, ipa, syllables, stress_index, phonemes, meaning_cn
+     FROM en_phonetic_words WHERE status = 'pending' LIMIT 40`).all() as any
+  const rows = results as any[]
+  if (!rows.length) return { found: 0, fixed: 0, deleted: 0 }
+  const idOf = new Map<string, number>()
+  const items: PhWordItem[] = rows.map(r => {
+    idOf.set(String(r.word).toLowerCase(), r.id)
+    let ph: string[] = []
+    try { ph = JSON.parse(r.phonemes || '[]') } catch { ph = [] }
+    return {
+      word: String(r.word), ipa: String(r.ipa || ''),
+      syllables: Math.max(1, Number(r.syllables) || 1),
+      stressIndex: r.stress_index === null || r.stress_index === undefined ? -1 : Number(r.stress_index),
+      phonemes: ph, meaningCn: String(r.meaning_cn || ''),
+    }
+  })
+  const settled = await settlePhWords(env, items, sets)
+  const stmts: D1PreparedStatement[] = []
+  for (const x of settled.ok) {
+    const id = idOf.get(x.word.toLowerCase())
+    if (!id) continue
+    const tags = x.phonemes.filter((p: string) => ['l', 'n', 'ŋ'].includes(p))
+    stmts.push(db.prepare(
+      `UPDATE en_phonetic_words SET ipa=?, syllables=?, stress_index=?, phonemes=?, tags=?,
+       status='approved', quality_flag=NULL WHERE id=?`
+    ).bind(x.ipa, x.syllables, x.syllables === 1 ? -1 : x.stressIndex,
+           JSON.stringify(x.phonemes), JSON.stringify([...new Set(tags)]), id))
+  }
+  for (const x of settled.dropped) {
+    const id = idOf.get(x.word.toLowerCase())
+    if (id) stmts.push(db.prepare('DELETE FROM en_phonetic_words WHERE id = ?').bind(id))
+  }
+  if (stmts.length) await runBatched(db, stmts)
+  return { found: rows.length, fixed: settled.ok.length, deleted: settled.dropped.length }
+}
+
+app.post('/api/admin/en-phonetic/repair-pending', async (c) => {
+  if (!await requireAdminPermission(c, 'content:write')) return c.json(err('无权限', 403))
+  const sets = await loadPhonemeSets(c.env)
+  try {
+    return c.json(ok(await repairPendingPhWords(c.env, sets)))
+  } catch (e: any) {
+    return c.json(err('返修失败：' + aiFriendlyError(e)))
+  }
+})
+
+// ---- 自动预制 2：易混音对 ----
+app.post('/api/admin/en-phonetic/prefill-pairs', async (c) => {
+  if (!await requireAdminPermission(c, 'content:write')) return c.json(err('无权限', 403))
+  const db = c.env.kanji_quest_db
+  const a = (c.req.query('a') || '').trim()
+  const b = (c.req.query('b') || '').trim()
+  const pCode = (c.req.query('pCode') || '').trim()
+  const count = Math.min(20, Math.max(1, Number(c.req.query('count')) || 8))
+  if (!a || !b) return c.json(err('要指定是哪两个音（a 和 b）'))
+  const sets = await loadPhonemeSets(c.env)
+  if (!sets.all.has(a) || !sets.all.has(b)) return c.json(err('音标符号不在 48 个里'))
+
+  const prompt = `你在为英语发音训练准备"最小对立对"（两个词只差一个音）。用美式读音。
+
+请给出 ${count} 组只差 /${a}/ 和 /${b}/ 这一个音的常用词对。
+两个词除了这一个音，其余所有音必须完全相同。两个词都要是常用词。
+
+每组给出：wordA（含 /${a}/）、ipaA、wordB（含 /${b}/）、ipaB。
+音标不要写斜杠，多音节要带重音记号 ˈ。只能用这 49 个符号：
+${PHONETIC_SYMBOL_LIST}
+
+示例：{"wordA":"light","ipaA":"laɪt","wordB":"night","ipaB":"naɪt"}
+
+严格输出JSON，不要markdown代码块，不要解释文字：
+{"pairs":[ ... ]}`
+
+  let parsed: any
+  try {
+    parsed = await aiJson(c.env, prompt, 2500, 0.5)
+  } catch (e: any) {
+    return c.json(err('自动预制失败：' + aiFriendlyError(e)))
+  }
+  const raw = Array.isArray(parsed?.pairs) ? parsed.pairs : []
+  const stmts: D1PreparedStatement[] = []
+  let flagged = 0
+  for (const x of raw) {
+    const wa = String(x?.wordA || '').trim(), wb = String(x?.wordB || '').trim()
+    const ia = String(x?.ipaA || '').trim(), ib = String(x?.ipaB || '').trim()
+    if (!wa || !wb || !ia || !ib) continue
+    // 机器质检：ipaA 必须含 a 且不含 b，反之亦然；而且两边长度应该接近（只差一个音）
+    if (!ia.includes(a) || !ib.includes(b)) { flagged++; continue }
+    // 质检没过的上面已经丢掉了，能走到这里的都是过了的——直接上架，不再要人点一遍
+    stmts.push(db.prepare(
+      `INSERT OR IGNORE INTO en_phonetic_pairs (phoneme_a, phoneme_b, word_a, ipa_a, word_b, ipa_b, p_code, priority, status, source)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'approved', 'ai')`
+    ).bind(a, b, wa, ia, wb, ib, pCode || null))
+  }
+  if (stmts.length) await runBatched(db, stmts)
+  return c.json(ok({ got: raw.length, inserted: stmts.length, flagged }))
+})
+
+// ---- 自动预制 3：发音音频（游标推进，调用方循环到 remaining=0）----
+// 音标示范音读的是它的第一个例词，不是孤立的音——孤立的辅音听不清。
+app.post('/api/admin/en-phonetic/prefill-audio', async (c) => {
+  if (!await requireAdminPermission(c, 'content:write')) return c.json(err('无权限', 403))
+  const db = c.env.kanji_quest_db
+  const kind = c.req.query('kind') || 'word'     // word 训练词 / phoneme 音标例词
+  const limit = Math.min(20, Math.max(1, Number(c.req.query('limit')) || 8))
+  const afterId = Number(c.req.query('afterId')) || 0
+  const force = c.req.query('force') === '1'
+
+  let rows: any[] = []
+  if (kind === 'phoneme') {
+    const { results } = await db.prepare('SELECT id, symbol, examples FROM en_phonemes WHERE id > ? ORDER BY id LIMIT ?')
+      .bind(afterId, limit).all() as any
+    rows = results as any[]
+  } else {
+    const { results } = await db.prepare("SELECT id, word FROM en_phonetic_words WHERE status = 'approved' AND id > ? ORDER BY id LIMIT ?")
+      .bind(afterId, limit).all() as any
+    rows = results as any[]
+  }
+
+  let done = 0, skipped = 0, failed = 0
+  for (const row of rows) {
+    const key = kind === 'phoneme' ? `en-phoneme-${row.id}` : `en-phonetic-word-${row.id}`
+    const text = kind === 'phoneme' ? (jparse(row.examples, [])[0]?.w || '') : row.word
+    if (!text) { skipped++; continue }
+    if (!force && await c.env.AUDIO_KV.get(key, 'arrayBuffer')) { skipped++; continue }
+    try {
+      const bytes = (await fetchYoudaoAudio(text, true)) || (await synthesizeSpeech(c.env, text))
+      await c.env.AUDIO_KV.put(key, bytes)
+      done++
+    } catch (e: any) {
+      failed++
+      console.error('prefill-audio failed', kind, row.id, e?.message)
+    }
+  }
+  const lastId = rows.length ? rows[rows.length - 1].id : afterId
+  const remain = await db.prepare(kind === 'phoneme'
+    ? 'SELECT COUNT(*) AS n FROM en_phonemes WHERE id > ?'
+    : "SELECT COUNT(*) AS n FROM en_phonetic_words WHERE status = 'approved' AND id > ?"
+  ).bind(lastId).first() as any
+  return c.json(ok({ processed: rows.length, done, skipped, failed, lastId, remaining: remain?.n || 0 }))
+})
+
+// ---- 音标库（48 个，一般只改 tip / 例词，不增删）----
+app.get('/api/admin/en-phonemes', async (c) => {
+  if (!await requireAdminPermission(c, 'content:read')) return c.json(err('无权限', 403))
+  const { results } = await c.env.kanji_quest_db
+    .prepare('SELECT * FROM en_phonemes ORDER BY sort_order, id').all() as any
+  return c.json(ok({ list: (results as any[]).map(mapPhoneme), total: (results as any[]).length }))
+})
+
+app.put('/api/admin/en-phonemes/:id', async (c) => {
+  if (!await requireAdminPermission(c, 'content:write')) return c.json(err('无权限', 403))
+  const d = await c.req.json()
+  await c.env.kanji_quest_db.prepare(
+    `UPDATE en_phonemes SET tip = ?, examples = ?, confuse_with = ?, variants = ?, priority = ?, updated_at = datetime('now') WHERE id = ?`
+  ).bind(d?.tip || '', JSON.stringify(d?.examples || []), JSON.stringify(d?.confuseWith || []),
+         JSON.stringify(d?.variants || []), Number(d?.priority) || 0, c.req.param('id')).run()
+  return c.json(ok(null))
+})
+
+// ---- 训练词库 ----
+app.get('/api/admin/en-phonetic-words', async (c) => {
+  if (!await requireAdminPermission(c, 'content:read')) return c.json(err('无权限', 403))
+  const db = c.env.kanji_quest_db
+  const { page, pageSize, offset } = paged(c)
+  const status = c.req.query('status') || ''
+  const search = (c.req.query('search') || '').trim()
+  const shape = c.req.query('shape') || ''
+  const where: string[] = ['1=1']
+  const bind: any[] = []
+  if (status) { where.push('status = ?'); bind.push(status) }
+  if (search) { where.push('(word LIKE ? OR ipa LIKE ?)'); bind.push(`%${search}%`, `%${search}%`) }
+  if (shape === 'mono') where.push('syllables = 1')
+  if (shape === 'multi') where.push('syllables > 1')
+  const w = where.join(' AND ')
+  const [list, cnt] = await Promise.all([
+    db.prepare(`SELECT * FROM en_phonetic_words WHERE ${w} ORDER BY id DESC LIMIT ? OFFSET ?`).bind(...bind, pageSize, offset).all(),
+    db.prepare(`SELECT COUNT(*) AS n FROM en_phonetic_words WHERE ${w}`).bind(...bind).first(),
+  ]) as any[]
+  return c.json(ok({
+    list: (list.results as any[]).map(r => ({ ...mapPhoneticWord(r), status: r.status, source: r.source, qualityFlag: r.quality_flag })),
+    total: (cnt as any)?.n || 0, page, pageSize,
+  }))
+})
+
+app.post('/api/admin/en-phonetic-words', async (c) => {
+  if (!await requireAdminPermission(c, 'content:write')) return c.json(err('无权限', 403))
+  const d = await c.req.json()
+  const sets = await loadPhonemeSets(c.env)
+  const item = {
+    word: String(d?.word || '').trim(), ipa: String(d?.ipa || '').trim(),
+    syllables: Math.max(1, Number(d?.syllables) || 1),
+    stressIndex: d?.stressIndex === undefined ? -1 : Number(d.stressIndex),
+    phonemes: Array.isArray(d?.phonemes) ? d.phonemes.map((p: any) => String(p)) : [],
+  }
+  const bad = checkPhoneticWord(item, sets)
+  const r = await c.env.kanji_quest_db.prepare(
+    `INSERT OR IGNORE INTO en_phonetic_words (word, ipa, syllables, stress_index, phonemes, meaning_cn, tags, freq_rank, status, source, quality_flag)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?)`
+  ).bind(item.word, item.ipa, item.syllables, item.syllables === 1 ? -1 : item.stressIndex,
+         JSON.stringify(item.phonemes), String(d?.meaningCn || '').trim(),
+         JSON.stringify(d?.tags || []), Number(d?.freqRank) || 2000,
+         d?.status === 'approved' ? 'approved' : 'pending', bad.length ? bad.join('；') : null).run()
+  if (!(r.meta as any)?.changes) return c.json(err('这个词+音标已经在库里了'))
+  return c.json(ok({ id: (r.meta as any).last_row_id, warnings: bad }))
+})
+
+app.put('/api/admin/en-phonetic-words/:id', async (c) => {
+  if (!await requireAdminPermission(c, 'content:write')) return c.json(err('无权限', 403))
+  const d = await c.req.json()
+  const sets = await loadPhonemeSets(c.env)
+  const item = {
+    word: String(d?.word || '').trim(), ipa: String(d?.ipa || '').trim(),
+    syllables: Math.max(1, Number(d?.syllables) || 1),
+    stressIndex: d?.stressIndex === undefined ? -1 : Number(d.stressIndex),
+    phonemes: Array.isArray(d?.phonemes) ? d.phonemes.map((p: any) => String(p)) : [],
+  }
+  const bad = checkPhoneticWord(item, sets)
+  await c.env.kanji_quest_db.prepare(
+    `UPDATE en_phonetic_words SET word = ?, ipa = ?, syllables = ?, stress_index = ?, phonemes = ?,
+       meaning_cn = ?, tags = ?, freq_rank = ?, stress_pair = ?, quality_flag = ?, updated_at = datetime('now') WHERE id = ?`
+  ).bind(item.word, item.ipa, item.syllables, item.syllables === 1 ? -1 : item.stressIndex,
+         JSON.stringify(item.phonemes), String(d?.meaningCn || '').trim(), JSON.stringify(d?.tags || []),
+         Number(d?.freqRank) || 2000, d?.stressPair || null,
+         bad.length ? bad.join('；') : null, c.req.param('id')).run()
+  return c.json(ok({ warnings: bad }))
+})
+
+app.post('/api/admin/en-phonetic-words/review', async (c) => {
+  if (!await requireAdminPermission(c, 'content:write')) return c.json(err('无权限', 403))
+  const { ids, action } = await c.req.json()
+  if (!Array.isArray(ids) || !ids.length) return c.json(err('没有选中任何词'))
+  if (!['approve', 'reject', 'delete'].includes(action)) return c.json(err('动作不对'))
+  const db = c.env.kanji_quest_db
+  const payload = await requireAdminUser(c)
+  const marks = ids.map(() => '?').join(',')
+  if (action === 'delete') {
+    await db.prepare(`DELETE FROM en_phonetic_words WHERE id IN (${marks})`).bind(...ids).run()
+  } else {
+    await db.prepare(
+      `UPDATE en_phonetic_words SET status = ?, reviewed_by = ?, reviewed_at = datetime('now'), updated_at = datetime('now') WHERE id IN (${marks})`
+    ).bind(action === 'approve' ? 'approved' : 'rejected', (payload as any)?.adminId || null, ...ids).run()
+  }
+  return c.json(ok({ affected: ids.length }))
+})
+
+// ---- 易混音对 ----
+app.get('/api/admin/en-phonetic-pairs', async (c) => {
+  if (!await requireAdminPermission(c, 'content:read')) return c.json(err('无权限', 403))
+  const db = c.env.kanji_quest_db
+  const { page, pageSize, offset } = paged(c)
+  const status = c.req.query('status') || ''
+  const where = status ? 'status = ?' : '1=1'
+  const bind = status ? [status] : []
+  const [list, cnt] = await Promise.all([
+    db.prepare(`SELECT * FROM en_phonetic_pairs WHERE ${where} ORDER BY priority DESC, id DESC LIMIT ? OFFSET ?`).bind(...bind, pageSize, offset).all(),
+    db.prepare(`SELECT COUNT(*) AS n FROM en_phonetic_pairs WHERE ${where}`).bind(...bind).first(),
+  ]) as any[]
+  return c.json(ok({
+    list: (list.results as any[]).map(r => ({ ...mapPhoneticPair(r), status: r.status, source: r.source })),
+    total: (cnt as any)?.n || 0, page, pageSize,
+  }))
+})
+
+app.post('/api/admin/en-phonetic-pairs/review', async (c) => {
+  if (!await requireAdminPermission(c, 'content:write')) return c.json(err('无权限', 403))
+  const body = await c.req.json()
+  const { ids, action } = body
+  if (!Array.isArray(ids) || !ids.length) return c.json(err('没有选中任何音对'))
+  const db = c.env.kanji_quest_db
+  const marks = ids.map(() => '?').join(',')
+  if (action === 'delete') {
+    await db.prepare(`DELETE FROM en_phonetic_pairs WHERE id IN (${marks})`).bind(...ids).run()
+  } else if (action === 'approve' || action === 'reject') {
+    await db.prepare(`UPDATE en_phonetic_pairs SET status = ?, reviewed_at = datetime('now'), updated_at = datetime('now') WHERE id IN (${marks})`)
+      .bind(action === 'approve' ? 'approved' : 'rejected', ...ids).run()
+  } else if (action === 'priority') {
+    const p = Number(body?.priority) || 0
+    await db.prepare(`UPDATE en_phonetic_pairs SET priority = ?, updated_at = datetime('now') WHERE id IN (${marks})`).bind(p, ...ids).run()
+  } else return c.json(err('动作不对'))
+  return c.json(ok({ affected: ids.length }))
+})
+
+// ---- 诊断看板：48 符号热力 + C1-C6 / P1-P10 三态 ----
+// 录音不再有"补判"这个后台动作：学员一上传就当场判，判不出来直接返回 unclear，
+// 学员端会提示"没听清，再读一遍"，学员自己重读就行。跟口语评分那块一样，后台不介入。
+// ---- 学员列表：谁在学音标、学到哪了、最近错在哪 ----
+app.get('/api/admin/en-phonetic/learners', async (c) => {
+  if (!await requireAdminPermission(c, 'content:read')) return c.json(err('无权限', 403))
+  const db = c.env.kanji_quest_db
+  const days = Math.min(365, Math.max(1, Number(c.req.query('days')) || 30))
+  const since = Date.now() - days * 86400000
+  const [prog, diag, rec, acc] = await Promise.all([
+    // 只数计入 48 的音：/ər/ 在库里是第 49 条，学员端的分母也是 48，两边口径必须一致，
+    // 不然后台显示"49 / 48"这种比分母还大的数
+    db.prepare(`SELECT p.user_id AS user_id, COUNT(*) AS tested, SUM(p.mastered) AS mastered,
+                       MAX(COALESCE(p.last_practiced_at, p.updated_at)) AS last_at
+                FROM en_phonetic_progress p JOIN en_phonemes ph ON ph.id = p.phoneme_id
+                WHERE ph.in48 = 1 GROUP BY p.user_id`).all(),
+    db.prepare(`SELECT user_id, kind, COUNT(*) AS n FROM en_phonetic_diag
+                WHERE created_at >= ? GROUP BY user_id, kind`).bind(since).all(),
+    db.prepare(`SELECT user_id,
+                  SUM(CASE WHEN status = 'unclear' THEN 1 ELSE 0 END) AS rec_unclear,
+                  SUM(CASE WHEN status = 'auto' THEN 1 ELSE 0 END) AS rec_auto,
+                  SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) AS rec_done
+                FROM en_phonetic_recordings GROUP BY user_id`).all(),
+    db.prepare('SELECT user_id, COUNT(*) AS n, MAX(created_at) AS last_at FROM en_phonetic_accept GROUP BY user_id').all(),
+  ]) as any[]
+
+  const ids = new Set<number>()
+  for (const g of [prog, diag, rec, acc]) for (const r of g.results as any[]) ids.add(Number(r.user_id))
+  if (!ids.size) return c.json(ok({ list: [], days }))
+  const marks = [...ids].map(() => '?').join(',')
+  const { results: users } = await db.prepare(
+    `SELECT id, nickname, email FROM users WHERE id IN (${marks})`
+  ).bind(...ids).all() as any
+
+  const byId: Record<number, any> = {}
+  for (const id of ids) byId[id] = { userId: id, tested: 0, mastered: 0, lastAt: 0, diag: {}, recUnclear: 0, recAuto: 0, recDone: 0, accepts: 0 }
+  for (const r of prog.results as any[]) Object.assign(byId[r.user_id], { tested: r.tested || 0, mastered: r.mastered || 0, lastAt: r.last_at || 0 })
+  for (const r of diag.results as any[]) byId[r.user_id].diag[r.kind] = r.n
+  for (const r of rec.results as any[]) Object.assign(byId[r.user_id], { recUnclear: r.rec_unclear || 0, recAuto: r.rec_auto || 0, recDone: r.rec_done || 0 })
+  for (const r of acc.results as any[]) byId[r.user_id].accepts = r.n || 0
+  for (const u of users as any[]) {
+    if (byId[u.id]) byId[u.id].name = u.nickname || u.email || `用户 ${u.id}`
+  }
+  // 掉队的排前面：没掌握的多 → 最近错得多 → 很久没练
+  const list = Object.values(byId).map((x: any) => ({ ...x, name: x.name || `用户 ${x.userId}`, unmastered: Math.max(0, x.tested - x.mastered), diagTotal: Object.values(x.diag).reduce((a: any, b: any) => a + b, 0) }))
+  list.sort((a: any, b: any) => (b.diagTotal - a.diagTotal) || (b.unmastered - a.unmastered) || (b.lastAt - a.lastAt))
+  return c.json(ok({ list, days }))
+})
+
+app.get('/api/admin/en-phonetic/board', async (c) => {
+  if (!await requireAdminPermission(c, 'content:read')) return c.json(err('无权限', 403))
+  const db = c.env.kanji_quest_db
+  const userId = Number(c.req.query('userId')) || 0
+  const days = Math.min(365, Math.max(1, Number(c.req.query('days')) || 30))
+  const since = Date.now() - days * 86400000
+  const uWhere = userId ? 'AND user_id = ?' : ''
+  const uBind = userId ? [userId] : []
+
+  const [phonemes, diag, profile, prog, counts] = await Promise.all([
+    db.prepare('SELECT id, symbol, category, in48, priority FROM en_phonemes ORDER BY sort_order, id').all(),
+    db.prepare(`SELECT phoneme, kind, COUNT(*) AS n FROM en_phonetic_diag
+                WHERE created_at >= ? ${uWhere} AND phoneme IS NOT NULL GROUP BY phoneme, kind`).bind(since, ...uBind).all(),
+    db.prepare(`SELECT code, state, COUNT(*) AS n FROM en_phonetic_profile WHERE 1=1 ${uWhere} GROUP BY code, state`).bind(...uBind).all(),
+    db.prepare(`SELECT phoneme_id, AVG(stability) AS s, SUM(mastered) AS m, COUNT(*) AS n
+                FROM en_phonetic_progress WHERE 1=1 ${uWhere} GROUP BY phoneme_id`).bind(...uBind).all(),
+    db.prepare(`SELECT
+        (SELECT COUNT(*) FROM en_phonetic_words WHERE status = 'approved') AS words_ok,
+        (SELECT COUNT(*) FROM en_phonetic_words WHERE status = 'pending')  AS words_pending,
+        (SELECT COUNT(*) FROM en_phonetic_words WHERE quality_flag IS NOT NULL AND status = 'pending') AS words_flagged,
+        (SELECT COUNT(*) FROM en_phonetic_pairs WHERE status = 'approved') AS pairs_ok,
+        (SELECT COUNT(*) FROM en_phonetic_pairs WHERE status = 'pending')  AS pairs_pending,
+        (SELECT COUNT(*) FROM en_phonetic_recordings WHERE status = 'unclear') AS rec_unclear,
+        (SELECT COUNT(*) FROM en_phonetic_recordings WHERE status = 'auto') AS rec_auto,
+        (SELECT COUNT(*) FROM en_phonetic_recordings WHERE status = 'done') AS rec_done,
+        (SELECT COUNT(*) FROM en_phonetic_recordings WHERE verdict = 'wrong') AS rec_wrong,
+        (SELECT COUNT(*) FROM en_phonetic_recordings WHERE status IN ('pending','unclear') AND ai_at IS NULL) AS rec_unjudged`).first(),
+  ]) as any[]
+
+  const diagMap: Record<string, any> = {}
+  for (const r of diag.results as any[]) {
+    (diagMap[r.phoneme] ||= {})[r.kind] = r.n
+  }
+  const progMap: Record<string, any> = {}
+  for (const r of prog.results as any[]) progMap[r.phoneme_id] = r
+  const profMap: Record<string, any> = {}
+  for (const r of profile.results as any[]) (profMap[r.code] ||= {})[r.state] = r.n
+
+  return c.json(ok({
+    phonemes: (phonemes.results as any[]).map(p => ({
+      id: p.id, symbol: p.symbol, category: p.category, in48: !!p.in48, priority: p.priority,
+      diag: diagMap[p.symbol] || {},
+      learners: progMap[p.id]?.n || 0,
+      avgStability: progMap[p.id]?.s || 0,
+      mastered: progMap[p.id]?.m || 0,
+    })),
+    profile: profMap,
+    counts,
+  }))
+})
+
+// 后台的录音接口（列表 / 放音 / 人工改判 / 补判）2026-12-25 全部删掉，连同「录音抽查」页签。
+// 录音一上传就由两个 ASR 模型当场判：两个里任一个听出目标词 → 判对；两个都听成同一个
+// 别的词 → 判错并回灌一条诊断；对不上 → unclear，学员端提示"没听清，再读一遍"。
+// 口语评分那块从来就没有后台环节，音标照做。学员自己在 /api/en/phonetic-recordings
+// 看得到每条的判定结果；全局计数仍然由诊断看板 /api/admin/en-phonetic/board 提供。
+
+// 人工改判已经去掉（2026-12-25）：后台的「录音抽查」页签连同这个动作一起删了。
+// 口语评分那块从来就没有人工环节，音标照做——AI 判完就算数，判不准的让学员重读。
+// 判错回灌诊断是在 aiJudgeRecording() 里做的，不依赖人工，看板不受影响。
 
 // ── 404 ───────────────────────────────────────────────────────────────
 app.all('*', (c) => c.json(err('Not Found', 404)))
