@@ -203,6 +203,16 @@ async function requireAdminPermission(c: any, key: string) {
   return (payload as any).permissions.includes(key) ? payload : null
 }
 
+// D1 一条语句最多 100 个绑定参数。批量操作（全选一页去审批、一次投几百个词）
+// 把 id 一个个绑进 IN (?,?,...) 就会 "too many SQL variables" 直接 500。留 20 个余量给
+// status / adminId 这类固定参数。
+const SQL_VARS = 80
+function chunk<T>(a: T[], n = SQL_VARS): T[][] {
+  const out: T[][] = []
+  for (let i = 0; i < a.length; i += n) out.push(a.slice(i, i + n))
+  return out
+}
+
 function paged(c: any) {
   const page     = Math.max(1, Number(c.req.query('page')) || 1)
   const pageSize = Math.min(1000, Math.max(1, Number(c.req.query('pageSize')) || 20))
@@ -7720,11 +7730,13 @@ app.get('/api/en/phonetic-accept/draw', async (c) => {
   const payload = await auth(c)
   if (!payload) return c.json(err('未登录', 401))
   const db = c.env.kanji_quest_db
-  const [allWords, seen] = await Promise.all([
+  const [allWords, seen, phonemeRows, pairRows] = await Promise.all([
     db.prepare("SELECT * FROM en_phonetic_words WHERE status = 'approved'").all(),
     db.prepare(`SELECT DISTINCT word_id FROM en_phonetic_diag WHERE user_id = ? AND word_id > 0
                 UNION SELECT DISTINCT word_id FROM en_phonetic_recordings WHERE user_id = ? AND word_id > 0`)
       .bind(payload.userId, payload.userId).all(),
+    db.prepare('SELECT symbol, tip, confuse_with, examples FROM en_phonemes ORDER BY sort_order, id').all(),
+    db.prepare("SELECT phoneme_a, phoneme_b, word_a, word_b FROM en_phonetic_pairs WHERE status = 'approved'").all(),
   ]) as any[]
   const seenIds = new Set((seen.results as any[]).map(r => r.word_id))
   const pool = (allWords.results as any[]).map(mapPhoneticWord).filter(w => !seenIds.has(w.id))
@@ -7759,6 +7771,21 @@ app.get('/api/en/phonetic-accept/draw', async (c) => {
     poolSize: pool.length,
     // 词不够就老实说，别凑够 20 个假装能验收
     enough: picked.length >= 20,
+    // 判定和建议都在学员自己的浏览器里当场做（2026-12-25 改），所以要用的料得一次发全：
+    //   phonemes 口型提示和易混音 → 读错时说得出"这个音该怎么摆嘴"
+    //   pairs    易混词对         → 听成 night 而目标是 light，能直接说"把 /l/ 读成了 /n/"
+    //   lexicon  已上架词的音标   → 听成的词凑巧在库里时，能逐个音素比出差在哪
+    // 三张加起来也就一百多条，跟 20 个词一起发过去，整场测下来不用再请求一次。
+    phonemes: (phonemeRows.results as any[]).map(r => ({
+      symbol: r.symbol, tip: r.tip || '',
+      confuseWith: jparse(r.confuse_with, []), examples: jparse(r.examples, []),
+    })),
+    pairs: (pairRows.results as any[]).map(r => ({
+      a: r.phoneme_a, b: r.phoneme_b, wordA: r.word_a, wordB: r.word_b,
+    })),
+    lexicon: (allWords.results as any[]).map(r => ({
+      word: r.word, ipa: r.ipa, phonemes: jparse(r.phonemes, []),
+    })),
   }))
 })
 
@@ -7769,13 +7796,28 @@ app.post('/api/en/phonetic-accept', async (c) => {
   const wordIds = Array.isArray(body?.wordIds) ? body.wordIds : []
   const results = Array.isArray(body?.results) ? body.results : []
   const total = wordIds.length || 20
-  // 这里只记"哪些词、录音是哪条"。分数由 GET 按每条录音的 AI 判定结果现算（见上面）。
-  const ins = await c.env.kanji_quest_db.prepare(
+  const db = c.env.kanji_quest_db
+  // 2026-12-25 起判定在学员自己的浏览器里当场做完（Web Speech 识别 + 比对），这里只收结果。
+  // 录音不再上传：验收测从来就没有人要看录音，传上来只是让学员干等，判完也还得回首页才看得见。
+  const graded = results.filter((x: any) => x && typeof x.ok === 'boolean')
+  const score = graded.filter((x: any) => x.ok).length
+  const settled = graded.length >= total
+  const passed = settled && score >= 17 ? 1 : 0
+  const ins = await db.prepare(
     `INSERT INTO en_phonetic_accept (user_id, word_ids, results, score, total, passed, started_at, finished_at)
-     VALUES (?, ?, ?, 0, ?, 0, ?, ?)`
-  ).bind(payload.userId, JSON.stringify(wordIds), JSON.stringify(results), total,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  ).bind(payload.userId, JSON.stringify(wordIds), JSON.stringify(results), score, total, passed,
          Number(body?.startedAt) || 0, Number(body?.finishedAt) || Date.now()).run()
-  return c.json(ok({ id: (ins.meta as any)?.last_row_id, total, submitted: results.length }))
+  // 读错的回灌诊断，今日派题据此加练那个音。原来这一步长在 aiJudgeRecording 里，
+  // 判定挪到学员端之后必须在这儿补上，否则验收测测出来的问题进不了诊断看板。
+  const diags = graded.filter((x: any) => x.ok === false)
+  if (diags.length) {
+    await db.batch(diags.map((x: any) => db.prepare(
+      'INSERT INTO en_phonetic_diag (user_id, kind, r_tag, phoneme, mistaken_as, word_id, day_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+    ).bind(payload.userId, x.phoneme ? 'sound' : 'guess', 'ACCEPT',
+           x.phoneme || null, x.as || x.heard || null, Number(x.wordId) || 0, '', Date.now())))
+  }
+  return c.json(ok({ id: (ins.meta as any)?.last_row_id, total, submitted: graded.length, score, passed: !!passed }))
 })
 
 // 验收成绩不存死分数，每次读的时候从每条录音的判定结果现算：
@@ -7785,7 +7827,7 @@ app.get('/api/en/phonetic-accept', async (c) => {
   if (!payload) return c.json(err('未登录', 401))
   const db = c.env.kanji_quest_db
   const { results } = await db.prepare(
-    'SELECT id, word_ids, results, total, started_at, finished_at, created_at FROM en_phonetic_accept WHERE user_id = ? ORDER BY id DESC LIMIT 20'
+    'SELECT id, word_ids, results, score, passed, total, started_at, finished_at, created_at FROM en_phonetic_accept WHERE user_id = ? ORDER BY id DESC LIMIT 20'
   ).bind(payload.userId).all() as any
   const rows = results as any[]
   const recIds = new Set<number>()
@@ -7801,6 +7843,17 @@ app.get('/api/en/phonetic-accept', async (c) => {
   }
   return c.json(ok(rows.map(r => {
     const items = jparse(r.results, [])
+    // 2026-12-25 之后的记录：判定在学员端当场做完，分数是存死的，不用再查录音
+    const graded = items.filter((x: any) => x && typeof x.ok === 'boolean')
+    if (graded.length) {
+      const total = r.total || items.length || 20
+      return {
+        id: r.id, total, reviewed: graded.length, score: r.score || 0,
+        passed: !!r.passed, settled: graded.length >= total,
+        startedAt: r.started_at, finishedAt: r.finished_at, createdAt: r.created_at,
+      }
+    }
+    // 老记录：那会儿录音传到后台判，分数按每条录音的判定结果现算
     let reviewed = 0, score = 0
     for (const x of items) {
       const v = verdicts[Number(x?.recordingId)]
@@ -8338,13 +8391,15 @@ app.post('/api/admin/en-phonetic-words/review', async (c) => {
   if (!['approve', 'reject', 'delete'].includes(action)) return c.json(err('动作不对'))
   const db = c.env.kanji_quest_db
   const payload = await requireAdminUser(c)
-  const marks = ids.map(() => '?').join(',')
-  if (action === 'delete') {
-    await db.prepare(`DELETE FROM en_phonetic_words WHERE id IN (${marks})`).bind(...ids).run()
-  } else {
-    await db.prepare(
-      `UPDATE en_phonetic_words SET status = ?, reviewed_by = ?, reviewed_at = datetime('now'), updated_at = datetime('now') WHERE id IN (${marks})`
-    ).bind(action === 'approve' ? 'approved' : 'rejected', (payload as any)?.adminId || null, ...ids).run()
+  for (const part of chunk(ids)) {
+    const marks = part.map(() => '?').join(',')
+    if (action === 'delete') {
+      await db.prepare(`DELETE FROM en_phonetic_words WHERE id IN (${marks})`).bind(...part).run()
+    } else {
+      await db.prepare(
+        `UPDATE en_phonetic_words SET status = ?, reviewed_by = ?, reviewed_at = datetime('now'), updated_at = datetime('now') WHERE id IN (${marks})`
+      ).bind(action === 'approve' ? 'approved' : 'rejected', (payload as any)?.adminId || null, ...part).run()
+    }
   }
   return c.json(ok({ affected: ids.length }))
 })
@@ -8373,16 +8428,19 @@ app.post('/api/admin/en-phonetic-pairs/review', async (c) => {
   const { ids, action } = body
   if (!Array.isArray(ids) || !ids.length) return c.json(err('没有选中任何音对'))
   const db = c.env.kanji_quest_db
-  const marks = ids.map(() => '?').join(',')
-  if (action === 'delete') {
-    await db.prepare(`DELETE FROM en_phonetic_pairs WHERE id IN (${marks})`).bind(...ids).run()
-  } else if (action === 'approve' || action === 'reject') {
-    await db.prepare(`UPDATE en_phonetic_pairs SET status = ?, reviewed_at = datetime('now'), updated_at = datetime('now') WHERE id IN (${marks})`)
-      .bind(action === 'approve' ? 'approved' : 'rejected', ...ids).run()
-  } else if (action === 'priority') {
-    const p = Number(body?.priority) || 0
-    await db.prepare(`UPDATE en_phonetic_pairs SET priority = ?, updated_at = datetime('now') WHERE id IN (${marks})`).bind(p, ...ids).run()
-  } else return c.json(err('动作不对'))
+  if (!['delete', 'approve', 'reject', 'priority'].includes(action)) return c.json(err('动作不对'))
+  for (const part of chunk(ids)) {
+    const marks = part.map(() => '?').join(',')
+    if (action === 'delete') {
+      await db.prepare(`DELETE FROM en_phonetic_pairs WHERE id IN (${marks})`).bind(...part).run()
+    } else if (action === 'approve' || action === 'reject') {
+      await db.prepare(`UPDATE en_phonetic_pairs SET status = ?, reviewed_at = datetime('now'), updated_at = datetime('now') WHERE id IN (${marks})`)
+        .bind(action === 'approve' ? 'approved' : 'rejected', ...part).run()
+    } else {
+      const p = Number(body?.priority) || 0
+      await db.prepare(`UPDATE en_phonetic_pairs SET priority = ?, updated_at = datetime('now') WHERE id IN (${marks})`).bind(p, ...part).run()
+    }
+  }
   return c.json(ok({ affected: ids.length }))
 })
 
@@ -8415,10 +8473,15 @@ app.get('/api/admin/en-phonetic/learners', async (c) => {
   const ids = new Set<number>()
   for (const g of [prog, diag, rec, acc]) for (const r of g.results as any[]) ids.add(Number(r.user_id))
   if (!ids.size) return c.json(ok({ list: [], days }))
-  const marks = [...ids].map(() => '?').join(',')
+  // 名字不能用 IN (?,?,...) 把学员 id 一个个绑进去：D1 一条语句最多 100 个绑定参数，
+  // 学员一过百这个接口就 500（本地跑测试攒到一百多个账号时就炸了）。改成子查询，只绑一个 since。
   const { results: users } = await db.prepare(
-    `SELECT id, nickname, email FROM users WHERE id IN (${marks})`
-  ).bind(...ids).all() as any
+    `SELECT id, nickname, email FROM users WHERE id IN (
+       SELECT user_id FROM en_phonetic_progress
+       UNION SELECT user_id FROM en_phonetic_diag WHERE created_at >= ?
+       UNION SELECT user_id FROM en_phonetic_recordings
+       UNION SELECT user_id FROM en_phonetic_accept)`
+  ).bind(since).all() as any
 
   const byId: Record<number, any> = {}
   for (const id of ids) byId[id] = { userId: id, tested: 0, mastered: 0, lastAt: 0, diag: {}, recUnclear: 0, recAuto: 0, recDone: 0, accepts: 0 }
