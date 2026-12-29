@@ -2382,11 +2382,17 @@ app.get('/api/prefs', async (c) => {
   const payload = await auth(c)
   if (!payload) return c.json(err('未登录', 401))
   const { results } = await c.env.kanji_quest_db.prepare(
-    'SELECT pref_key, pref_value FROM user_prefs WHERE user_id = ?'
+    "SELECT pref_key, pref_value, CAST(strftime('%s', updated_at) AS INTEGER) * 1000 AS updated_ms FROM user_prefs WHERE user_id = ?"
   ).bind(payload.userId).all()
   const map: Record<string, string> = {}
-  for (const r of results as any[]) map[r.pref_key] = r.pref_value
-  return c.json(ok(map))
+  // updatedAt 放在 data 外面：data 还是原来的 { key: value }，老版本前端照常能用。
+  // 前端拿它跟"本地改了但没传上来"的那次修改比，谁新听谁的
+  const updatedAt: Record<string, number> = {}
+  for (const r of results as any[]) {
+    map[r.pref_key] = r.pref_value
+    updatedAt[r.pref_key] = Number(r.updated_ms) || 0
+  }
+  return c.json({ ...ok(map), updatedAt })
 })
 
 app.put('/api/prefs/:key', async (c) => {
@@ -7480,8 +7486,15 @@ app.post('/api/en/phonetic-diag', async (c) => {
   if (!Array.isArray(items) || !items.length) return c.json(ok({ inserted: 0 }))
   const db = c.env.kanji_quest_db
   const valid = items.filter((x: any) => DIAG_KINDS.includes(x?.kind)).slice(0, 500)
-  const stmts = valid.map((x: any) => db.prepare(
-    'INSERT INTO en_phonetic_diag (user_id, kind, r_tag, phoneme, mistaken_as, word_id, day_key, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
+  // 离开页面那一刻发出的请求常常已经写进来了、但前端没收到回应，下次打开会整批再发一遍。
+  // created_at 是学员端作答的毫秒时间戳，同一时刻同一个音的同一种错就是同一条，不重复记
+  const stmts = valid.map((x: any) => db.prepare(`
+    INSERT INTO en_phonetic_diag (user_id, kind, r_tag, phoneme, mistaken_as, word_id, day_key, created_at)
+    SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+    WHERE NOT EXISTS (
+      SELECT 1 FROM en_phonetic_diag
+      WHERE user_id = ?1 AND created_at = ?8 AND kind = ?2 AND r_tag = ?3 AND phoneme IS ?4 AND word_id = ?6
+    )`
   ).bind(payload.userId, x.kind, String(x.rTag || 'R1'), x.phoneme || null,
          x.mistakenAs || null, Number(x.wordId) || 0, String(x.dayKey || ''), Number(x.at) || Date.now()))
   await runBatched(db, stmts)
