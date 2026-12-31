@@ -4038,7 +4038,14 @@ async function attemptGenerateEnGrammarQuestions(env: Env, point: any, count: nu
       if (new Set(opts).size !== opts.length) return false
       return opts.filter(o => o === String(q.answer).trim()).length === 1
     }
-    const valid = qs.filter((q: any) => basicOk(q) && choiceOk(q))
+    // 改错题的原句必须真的有错，答案必须是英文句子：题库里出过"原句和答案一模一样"
+    // （没东西可改）和"答案是中文译文"（译法不唯一，没法判分）这两类题
+    const correctOk = (q: any) => {
+      if (q.type !== 'correct') return true
+      const answer = String(q.answer).trim()
+      return answer !== String(q.stem).trim() && !/[\u4e00-\u9fff]/.test(answer) && !/\b(is|sentence) (actually |already )?correct\b/i.test(answer)
+    }
+    const valid = qs.filter((q: any) => basicOk(q) && choiceOk(q) && correctOk(q))
     if (!valid.length) return { questions: [], error: 'AI 没有给出任何有效题目，请重试' }
     return {
       questions: valid.map((q: any) => ({
